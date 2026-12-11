@@ -85,6 +85,18 @@ class ResourceUnitTests(unittest.TestCase):
             self.assertEqual(json.loads(result.read_text())["code"], 7)
             self.assertFalse((Path(directory) / "active.json").exists())
 
+    def test_guard_can_return_legacy_integer_to_queued_caller(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(RESOURCE, "STATE_DIR", Path(directory)), \
+             mock.patch.object(RESOURCE, "ACTIVE_FILE", Path(directory) / "active.json"), \
+             mock.patch.object(RESOURCE, "memory_pressure", return_value=(1, "normal")):
+            result = Path(directory) / "result"
+            code = RESOURCE.guard_execute(
+                ["/bin/sh", "-c", "exit 7"], time.monotonic() + 1, result, structured_result=False,
+            )
+            self.assertEqual(code, 7)
+            self.assertEqual(result.read_text(), "7")
+
     def test_guard_preserves_argv_stdin_and_worker_environment(self):
         with tempfile.TemporaryDirectory() as directory, \
              mock.patch.object(RESOURCE, "STATE_DIR", Path(directory)), \

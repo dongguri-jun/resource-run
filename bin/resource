@@ -195,6 +195,7 @@ def _limited_environment() -> dict[str, str]:
     environment = os.environ.copy()
     internal = (
         "RESOURCE_COMMAND_JSON", "RESOURCE_RESULT_FILE", "RESOURCE_DEADLINE",
+        "RESOURCE_RESULT_VERSION",
         "RESOURCE_RUN_ID", "RESOURCE_ALLOW_IMMEDIATE", "RESOURCE_ACTIVE_FILE",
         "RESOURCE_CALLER_PARALLEL_HOME", "RESOURCE_CALLER_PARALLEL_HOME_SET",
         "RESOURCE_SEM_PGID",
@@ -216,11 +217,13 @@ def _limited_environment() -> dict[str, str]:
     return environment
 
 
-def _write_result(result_file: Path, result: dict[str, Any]) -> None:
+def _write_result(result_file: Path, result: dict[str, Any], structured: bool = True) -> None:
+    if not structured and "code" not in result:
+        return
     temporary = result_file.with_name(result_file.name + ".pending")
     fd = os.open(temporary, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="ascii") as stream:
-        json.dump(result, stream)
+        json.dump(result if structured else result["code"], stream)
     temporary.replace(result_file)
 
 
@@ -264,7 +267,7 @@ def _finish_run(
         "pressure": result.get("pressure"),
         "blocked_pressure": result.get("blocked_pressure"),
         "timeout_seconds": wait_timeout,
-        "wait_ms": _elapsed_ms(submitted, decided),
+        "wait_ms": _elapsed_ms(submitted, decided) if reason != "legacy_result" else None,
         "slot_wait_ms": _elapsed_ms(submitted, slot_wait_ended) if slot_wait_ended is not None else None,
         "memory_wait_ms": _elapsed_ms(acquired, decided) if acquired is not None else None,
         "run_ms": _elapsed_ms(started, result.get("finished", now)) if started is not None else None,
@@ -292,12 +295,17 @@ def _finish_run(
 def guard_execute(
     command: list[str], deadline: float, result_file: Path, run_id: str = "direct",
     allow_immediate: bool = False, process_group: int | None = None,
+    structured_result: bool = True,
 ) -> int:
     timing: dict[str, Any] = {"acquired": time.monotonic()}
 
     def finish(code: int, reason: str) -> int:
         timing.setdefault("decided", time.monotonic())
-        _write_result(result_file, {**timing, "code": code, "reason": reason})
+        if not structured_result and reason == "memory_timeout":
+            print(f"resource: heavy job not started: memory pressure is {timing['pressure']}", file=sys.stderr)
+        if not structured_result and reason == "admission_timeout":
+            print("resource: heavy job not started: wait timeout expired", file=sys.stderr)
+        _write_result(result_file, {**timing, "code": code, "reason": reason}, structured_result)
         return code
 
     if process_group is not None:
@@ -309,7 +317,7 @@ def guard_execute(
             return finish(126, "runner_error")
         if os.getpgrp() != process_group:
             return finish(126, "runner_error")
-    _write_result(result_file, timing)
+    _write_result(result_file, timing, structured_result)
     _write_active(command, "waiting_for_memory", run_id)
     child: subprocess.Popen[bytes] | None = None
     stop_signal: int | None = None
@@ -338,14 +346,14 @@ def guard_execute(
                 break
             if timing.get("blocked_pressure") != label:
                 timing["blocked_pressure"] = label
-                _write_result(result_file, timing)
+                _write_result(result_file, timing, structured_result)
             if time.monotonic() >= deadline:
                 return finish(75, "memory_timeout")
             stop_event.wait(min(5.0, max(0.05, deadline - time.monotonic())))
 
         timing["decided"] = time.monotonic()
         timing["command_started"] = None
-        _write_result(result_file, timing)
+        _write_result(result_file, timing, structured_result)
         try:
             # Keep the target in GNU sem's isolated process group. The outer
             # runner can then cancel sem, this guard, and the whole target tree
@@ -359,7 +367,7 @@ def guard_execute(
             return finish(126, "spawn_error")
         timing["started"] = time.monotonic()
         try:
-            _write_result(result_file, timing)
+            _write_result(result_file, timing, structured_result)
             _write_active(command, "running", run_id)
         except OSError:
             print("resource: could not update running state", file=sys.stderr)
@@ -374,6 +382,8 @@ def guard_execute(
 
 def _internal_guard() -> int:
     result_file: Path | None = None
+    # A queued caller may enter this guard after its executable is upgraded.
+    structured_result = os.environ.get("RESOURCE_RESULT_VERSION") == "1"
     try:
         command = json.loads(os.environ["RESOURCE_COMMAND_JSON"])
         result_file = Path(os.environ["RESOURCE_RESULT_FILE"])
@@ -387,11 +397,11 @@ def _internal_guard() -> int:
         print("resource: invalid internal invocation", file=sys.stderr)
         if result_file is not None:
             try:
-                _write_result(result_file, {"code": 64, "reason": "runner_error"})
+                _write_result(result_file, {"code": 64, "reason": "runner_error"}, structured_result)
             except OSError:
                 pass
         return 64
-    return guard_execute(command, deadline, result_file, run_id, allow_immediate, process_group)
+    return guard_execute(command, deadline, result_file, run_id, allow_immediate, process_group, structured_result)
 
 
 def run_heavy(command: list[str], wait_timeout: float, helper_path: Path | None = None) -> int:
@@ -416,6 +426,7 @@ def run_heavy(command: list[str], wait_timeout: float, helper_path: Path | None 
     environment.update({
         "RESOURCE_COMMAND_JSON": json.dumps(command),
         "RESOURCE_RESULT_FILE": str(result_file),
+        "RESOURCE_RESULT_VERSION": "1",
         "RESOURCE_DEADLINE": str(submitted + wait_timeout),
         "RESOURCE_RUN_ID": run_id,
         "RESOURCE_ALLOW_IMMEDIATE": "1" if wait_timeout == 0 else "0",
@@ -452,7 +463,10 @@ def run_heavy(command: list[str], wait_timeout: float, helper_path: Path | None 
         missing_result = False
         try:
             result = json.loads(result_file.read_text(encoding="ascii"))
-            if not isinstance(result, dict):
+            if type(result) is int:
+                # A rollback can send a queued new caller to a legacy guard.
+                result = {"code": result, "reason": "legacy_result", "command_started": None}
+            elif not isinstance(result, dict):
                 result = {}
         except FileNotFoundError:
             missing_result = True

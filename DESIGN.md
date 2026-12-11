@@ -17,7 +17,7 @@ v0.1은 GNU Parallel의 `sem`과 기존 슬롯 식별자 및 경로를 유지한
 ## 구현 간 호환 기준
 
 - 명령 표면은 `resource status --json`과 `resource run --wait-timeout SECONDS -- COMMAND …`다. 상태 JSON의 기존 키와 형식을 유지한다. 대기 시간의 기본값은 300초다. 시작 전 시간 초과는 75, 실행기와 내부 작업 사이의 결과 전달 실패는 70이다. 자식 명령의 종료 코드는 그대로 전달하고, 신호로 종료된 경우에는 `128 + 신호 번호`를 반환한다. 자식도 75로 종료할 수 있으므로, 이 경우 이력의 `reason`은 `command_exit`이다.
-- 혼합 설치에서는 GNU `sem`의 `PARALLEL_HOME=$HOME/Library/Caches/resource-runner/parallel`, 슬롯 ID `codex-resource-heavy-<UID>`, 동시 작업 1개를 유지한다. `active.json`의 `pid`, `executable`, `state`(`waiting_for_memory` 또는 `running`), `started_at`, `run_id`도 유지한다. 개별 실행 전후에 사용하는 임시 결과 파일은 구현 내부 형식이다.
+- 혼합 설치에서는 GNU `sem`의 `PARALLEL_HOME=$HOME/Library/Caches/resource-runner/parallel`, 슬롯 ID `codex-resource-heavy-<UID>`, 동시 작업 1개를 유지한다. `active.json`의 `pid`, `executable`, `state`(`waiting_for_memory` 또는 `running`), `started_at`, `run_id`도 유지한다. 대기 중에 설치 파일이 교체될 수 있으므로 새 호출자는 `RESOURCE_RESULT_VERSION=1`로 구조화 결과를 요청한다. 새 작업 실행부는 이 표시가 없는 기존 호출자에게 정수 종료 코드를 쓰며, 새 호출자도 기존 작업 실행부의 정수 종료 코드를 읽을 수 있다.
 - 새 구현은 같은 슬롯에 구버전과 작업을 제출해 겹치지 않는지 검증한다. 압력 경고 시 대기, 종료 코드와 입출력 전달, 실행 중 취소 후 슬롯 재사용도 반복 검증한다.
 
 ## 실행 이력 v1
@@ -27,7 +27,7 @@ v0.1은 GNU Parallel의 `sem`과 기존 슬롯 식별자 및 경로를 유지한
 | 필드 | 의미 |
 | --- | --- |
 | `schema_version`, `timestamp`, `run_id` | 버전 1, 밀리초가 포함된 UTC ISO 8601 시각, 32자리 16진 실행 ID |
-| `reason`, `exit_code` | `slot_timeout`, `memory_timeout`, `admission_timeout`, `command_exit`, `cancelled`, `spawn_error`, `runner_error` 중 하나와 반환 코드 |
+| `reason`, `exit_code` | `slot_timeout`, `memory_timeout`, `admission_timeout`, `command_exit`, `cancelled`, `spawn_error`, `runner_error`, `legacy_result` 중 하나와 반환 코드. `legacy_result`는 구버전 작업 실행부가 정수 코드만 돌려준 경우 |
 | `command_started` | 시작 여부. 취소나 내부 실패로 판단할 수 없으면 `null` |
 | `pressure`, `blocked_pressure` | 마지막으로 결과에 반영된 압력과 대기 중 관측한 마지막 비정상 압력. 값은 `normal`, `warning`, `critical`, `unknown` 또는 미관측 시 `null` |
 | `timeout_seconds` | 설정한 시작 대기 한도. 초 단위 숫자 |
