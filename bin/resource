@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from enum import IntEnum
 import fcntl
 import hashlib
 import json
@@ -20,56 +23,539 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any
+from types import FrameType
+from typing import Final, Literal, Protocol, TypedDict, cast
 import uuid
 
 
-STATE_DIR = Path.home() / "Library" / "Caches" / "resource-runner"
-ACTIVE_FILE = STATE_DIR / "active.json"
-HISTORY_DAYS = 30
-HISTORY_MAX_BYTES = 1_000_000_000
-HISTORY_SEGMENT_BYTES = 16 * 1024 * 1024
-HISTORY_NAME = re.compile(r"history\.v1\.(\d{4}-\d{2}-\d{2})\.(\d{6}|legacy-[0-9a-f]{64})\.jsonl")
-SEMAPHORE_ID = f"codex-resource-heavy-{os.getuid()}"
-WORKER_LIMITS = {
+# ============================================================================
+# Section 1: Domain Contracts & Pure Business Rules
+# (No OS calls, no filesystem/subprocess I/O, no stdout/stderr printing)
+# ============================================================================
+
+STATE_DIR: Final[Path] = Path.home() / "Library" / "Caches" / "resource-runner"
+ACTIVE_FILE: Final[Path] = STATE_DIR / "active.json"
+SEMAPHORE_ID: Final[str] = f"codex-resource-heavy-{os.getuid()}"
+SCHEMA_VERSION: Final[int] = 1
+RESULT_PROTOCOL_VERSION: Final[str] = "1"
+DEFAULT_WAIT_TIMEOUT_SECONDS: Final[float] = 300.0
+DEFAULT_SWAP_SAMPLE_SECONDS: Final[float] = 0.35
+PARALLEL_LIMIT: Final[int] = 1
+HISTORY_DAYS: Final[int] = 30
+HISTORY_MAX_BYTES: Final[int] = 1_000_000_000
+HISTORY_SEGMENT_BYTES: Final[int] = 16 * 1024 * 1024
+HISTORY_NAME: Final[re.Pattern[str]] = re.compile(
+    r"history\.v1\.(\d{4}-\d{2}-\d{2})\.(\d{6}|legacy-[0-9a-f]{64})\.jsonl"
+)
+
+WORKER_LIMITS: Final[dict[str, int]] = {
     "OMP_NUM_THREADS": 2,
     "OPENBLAS_NUM_THREADS": 2,
     "MKL_NUM_THREADS": 2,
     "CMAKE_BUILD_PARALLEL_LEVEL": 2,
     "CARGO_BUILD_JOBS": 2,
 }
-PRESSURE = {1: "normal", 2: "warning", 4: "critical"}
-SEM_LAUNCHER = (
-    "import os,sys;"
-    "os.environ['RESOURCE_SEM_PGID']=str(os.getpid());"
-    "os.execvp(sys.argv[1],sys.argv[1:])"
+
+INTERNAL_ENV_KEYS: Final[tuple[str, ...]] = (
+    "RESOURCE_COMMAND_JSON",
+    "RESOURCE_RESULT_FILE",
+    "RESOURCE_DEADLINE",
+    "RESOURCE_RESULT_VERSION",
+    "RESOURCE_RUN_ID",
+    "RESOURCE_ALLOW_IMMEDIATE",
+    "RESOURCE_ACTIVE_FILE",
+    "RESOURCE_CALLER_PARALLEL_HOME",
+    "RESOURCE_CALLER_PARALLEL_HOME_SET",
+    "RESOURCE_SEM_PGID",
 )
+
+PressureLabel = Literal["normal", "warning", "critical", "unknown"]
+PRESSURE_BY_LEVEL: Final[dict[int, PressureLabel]] = {
+    1: "normal",
+    2: "warning",
+    4: "critical",
+}
+ActiveState = Literal["waiting_for_memory", "running"]
+RunReason = Literal[
+    "slot_timeout",
+    "memory_timeout",
+    "admission_timeout",
+    "command_exit",
+    "cancelled",
+    "spawn_error",
+    "runner_error",
+    "legacy_result",
+]
+CommandStartedState = Literal["unset", "false", "true", "unknown"]
+PreflightError = Literal["nested_invocation", "missing_sem"]
+
+
+class ExitCode(IntEnum):
+    OK = 0
+    USAGE = 64
+    UNAVAILABLE = 69
+    RUNNER_ERROR = 70
+    TIMEOUT = 75
+    CANNOT_EXECUTE = 126
+    NOT_FOUND = 127
 
 
 class SensorError(RuntimeError):
     pass
 
 
-def _check_output(argv: list[str], timeout: float = 3.0) -> str:
-    try:
-        return subprocess.run(
-            argv, check=True, text=True, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, timeout=timeout,
-        ).stdout
-    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        raise SensorError(argv[0]) from exc
+class ActiveJobPublicDict(TypedDict):
+    pid: int
+    executable: str
+    state: ActiveState
+    started_at: str
 
 
-def memory_pressure() -> tuple[int | None, str]:
+class ActiveJobFileDict(TypedDict):
+    pid: int
+    executable: str
+    state: ActiveState
+    started_at: str
+    run_id: str
+
+
+class AdmissionDict(TypedDict):
+    heavy_job_allowed: bool
+    memory_allows_start: bool
+    reason: str
+
+
+class MemoryDict(TypedDict):
+    pressure_level: int | None
+    pressure: PressureLabel
+    swap_used_bytes: int | None
+    swap_activity: dict[str, float] | None
+
+
+# JSON schema uses literal keys "1m", "5m", "15m", so functional TypedDict syntax is used.
+LoadAverageJsonDict = TypedDict(
+    "LoadAverageJsonDict",
+    {"1m": float, "5m": float, "15m": float},
+)
+
+
+class CpuDict(TypedDict):
+    logical_cores: int | None
+    load_average: LoadAverageJsonDict
+
+
+class RunnerDict(TypedDict):
+    parallel_limit: int
+    active: ActiveJobPublicDict | None
+
+
+class StatusSnapshotDict(TypedDict):
+    timestamp: str
+    admission: AdmissionDict
+    memory: MemoryDict
+    cpu: CpuDict
+    runner: RunnerDict
+
+
+class HistoryEventDict(TypedDict):
+    schema_version: int
+    timestamp: str
+    run_id: str
+    reason: RunReason
+    exit_code: int
+    command_started: bool | None
+    pressure: PressureLabel | None
+    blocked_pressure: PressureLabel | None
+    timeout_seconds: float
+    wait_ms: int | None
+    slot_wait_ms: int | None
+    memory_wait_ms: int | None
+    run_ms: int | None
+
+
+@dataclass(frozen=True)
+class PressureReading:
+    level: int | None
+    label: PressureLabel
+
+
+@dataclass(frozen=True)
+class ActiveJob:
+    pid: int
+    executable: str
+    state: ActiveState
+    started_at: str
+    run_id: str | None = None
+
+    def to_public_dict(self) -> ActiveJobPublicDict:
+        return {
+            "pid": self.pid,
+            "executable": self.executable,
+            "state": self.state,
+            "started_at": self.started_at,
+        }
+
+    def to_file_dict(self) -> ActiveJobFileDict:
+        return {
+            "pid": self.pid,
+            "executable": self.executable,
+            "state": self.state,
+            "started_at": self.started_at,
+            "run_id": self.run_id or "",
+        }
+
+
+@dataclass(frozen=True)
+class AdmissionDecision:
+    heavy_job_allowed: bool
+    memory_allows_start: bool
+    reason: str
+
+    def to_dict(self) -> AdmissionDict:
+        return {
+            "heavy_job_allowed": self.heavy_job_allowed,
+            "memory_allows_start": self.memory_allows_start,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class CpuSnapshot:
+    logical_cores: int | None
+    load_1m: float
+    load_5m: float
+    load_15m: float
+
+    def to_dict(self) -> CpuDict:
+        return {
+            "logical_cores": self.logical_cores,
+            "load_average": {
+                "1m": self.load_1m,
+                "5m": self.load_5m,
+                "15m": self.load_15m,
+            },
+        }
+
+
+@dataclass(frozen=True)
+class StatusSnapshot:
+    timestamp: str
+    admission: AdmissionDecision
+    pressure: PressureReading
+    swap_used_bytes: int | None
+    swap_activity: dict[str, float] | None
+    cpu: CpuSnapshot
+    parallel_limit: int
+    active: ActiveJob | None
+
+    def to_dict(self) -> StatusSnapshotDict:
+        return {
+            "timestamp": self.timestamp,
+            "admission": self.admission.to_dict(),
+            "memory": {
+                "pressure_level": self.pressure.level,
+                "pressure": self.pressure.label,
+                "swap_used_bytes": self.swap_used_bytes,
+                "swap_activity": self.swap_activity,
+            },
+            "cpu": self.cpu.to_dict(),
+            "runner": {
+                "parallel_limit": self.parallel_limit,
+                "active": self.active.to_public_dict() if self.active is not None else None,
+            },
+        }
+
+
+def _as_json_dict(raw: object) -> dict[str, object] | None:
+    if isinstance(raw, dict):
+        return cast("dict[str, object]", raw)
+    return None
+
+
+def _as_object_list(raw: object) -> list[object] | None:
+    if isinstance(raw, list):
+        return cast("list[object]", raw)
+    return None
+
+
+def _parse_pressure_opt(value: object) -> PressureLabel | None:
+    if value == "normal":
+        return "normal"
+    if value == "warning":
+        return "warning"
+    if value == "critical":
+        return "critical"
+    if value == "unknown":
+        return "unknown"
+    return None
+
+
+def _parse_reason_opt(value: object) -> RunReason | None:
+    if value == "slot_timeout":
+        return "slot_timeout"
+    if value == "memory_timeout":
+        return "memory_timeout"
+    if value == "admission_timeout":
+        return "admission_timeout"
+    if value == "command_exit":
+        return "command_exit"
+    if value == "cancelled":
+        return "cancelled"
+    if value == "spawn_error":
+        return "spawn_error"
+    if value == "runner_error":
+        return "runner_error"
+    if value == "legacy_result":
+        return "legacy_result"
+    return None
+
+
+def _parse_float_opt(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _parse_int_opt(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+@dataclass(frozen=True)
+class GuardProgress:
+    acquired: float | None = None
+    pressure: PressureLabel | None = None
+    blocked_pressure: PressureLabel | None = None
+    decided: float | None = None
+    command_started: CommandStartedState = "unset"
+    started: float | None = None
+    finished: float | None = None
+    code: int | None = None
+    reason: RunReason | None = None
+
+    def with_updates(
+        self,
+        *,
+        acquired: float | None = None,
+        pressure: PressureLabel | None = None,
+        blocked_pressure: PressureLabel | None = None,
+        decided: float | None = None,
+        command_started: CommandStartedState | None = None,
+        started: float | None = None,
+        finished: float | None = None,
+        code: int | None = None,
+        reason: RunReason | None = None,
+    ) -> GuardProgress:
+        return GuardProgress(
+            acquired=self.acquired if acquired is None else acquired,
+            pressure=self.pressure if pressure is None else pressure,
+            blocked_pressure=self.blocked_pressure if blocked_pressure is None else blocked_pressure,
+            decided=self.decided if decided is None else decided,
+            command_started=self.command_started if command_started is None else command_started,
+            started=self.started if started is None else started,
+            finished=self.finished if finished is None else finished,
+            code=self.code if code is None else code,
+            reason=self.reason if reason is None else reason,
+        )
+
+    def to_wire_dict(self) -> dict[str, object]:
+        payload: dict[str, object] = {}
+        if self.acquired is not None:
+            payload["acquired"] = self.acquired
+        if self.pressure is not None:
+            payload["pressure"] = self.pressure
+        if self.blocked_pressure is not None:
+            payload["blocked_pressure"] = self.blocked_pressure
+        if self.decided is not None:
+            payload["decided"] = self.decided
+        if self.command_started == "true":
+            payload["command_started"] = True
+        elif self.command_started == "false":
+            payload["command_started"] = False
+        elif self.command_started == "unknown":
+            payload["command_started"] = None
+        if self.started is not None:
+            payload["started"] = self.started
+        if self.finished is not None:
+            payload["finished"] = self.finished
+        if self.code is not None:
+            payload["code"] = self.code
+        if self.reason is not None:
+            payload["reason"] = self.reason
+        return payload
+
+    @classmethod
+    def from_wire_dict(cls, raw: Mapping[str, object]) -> GuardProgress:
+        cmd_started: CommandStartedState = "unset"
+        if "command_started" in raw:
+            raw_cs = raw["command_started"]
+            if raw_cs is True:
+                cmd_started = "true"
+            elif raw_cs is False:
+                cmd_started = "false"
+            elif raw_cs is None:
+                cmd_started = "unknown"
+        return cls(
+            acquired=_parse_float_opt(raw.get("acquired")),
+            pressure=_parse_pressure_opt(raw.get("pressure")),
+            blocked_pressure=_parse_pressure_opt(raw.get("blocked_pressure")),
+            decided=_parse_float_opt(raw.get("decided")),
+            command_started=cmd_started,
+            started=_parse_float_opt(raw.get("started")),
+            finished=_parse_float_opt(raw.get("finished")),
+            code=_parse_int_opt(raw.get("code")),
+            reason=_parse_reason_opt(raw.get("reason")),
+        )
+
+
+@dataclass(frozen=True)
+class GuardInvocation:
+    command: tuple[str, ...]
+    result_file: Path
+    deadline: float
+    run_id: str
+    allow_immediate: bool
+    process_group: int | None
+    structured_result: bool
+    active_file: Path | None = None
+
+    def to_env_updates(
+        self,
+        caller_env: Mapping[str, str],
+        parallel_home: Path,
+        active_file: Path,
+    ) -> dict[str, str]:
+        return {
+            "RESOURCE_COMMAND_JSON": json.dumps(list(self.command)),
+            "RESOURCE_RESULT_FILE": str(self.result_file),
+            "RESOURCE_RESULT_VERSION": RESULT_PROTOCOL_VERSION,
+            "RESOURCE_DEADLINE": str(self.deadline),
+            "RESOURCE_RUN_ID": self.run_id,
+            "RESOURCE_ALLOW_IMMEDIATE": "1" if self.allow_immediate else "0",
+            "RESOURCE_ACTIVE_FILE": str(self.active_file or active_file),
+            "RESOURCE_CALLER_PARALLEL_HOME_SET": "1" if "PARALLEL_HOME" in caller_env else "0",
+            "RESOURCE_CALLER_PARALLEL_HOME": caller_env.get("PARALLEL_HOME", ""),
+            "PARALLEL_HOME": str(parallel_home),
+        }
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str]) -> GuardInvocation:
+        structured_result = env.get("RESOURCE_RESULT_VERSION") == RESULT_PROTOCOL_VERSION
+        raw_command: object = json.loads(env["RESOURCE_COMMAND_JSON"])
+        command_list = _as_object_list(raw_command)
+        if not command_list:
+            raise ValueError("RESOURCE_COMMAND_JSON must be a non-empty list")
+        command_items: list[str] = []
+        for item in command_list:
+            if not isinstance(item, str):
+                raise ValueError("RESOURCE_COMMAND_JSON items must be strings")
+            command_items.append(item)
+        result_file_str = env["RESOURCE_RESULT_FILE"]
+        if not result_file_str:
+            raise ValueError("RESOURCE_RESULT_FILE must not be empty")
+        result_file = Path(result_file_str)
+        deadline = float(env["RESOURCE_DEADLINE"])
+        run_id = env["RESOURCE_RUN_ID"]
+        allow_immediate = env.get("RESOURCE_ALLOW_IMMEDIATE") == "1"
+        process_group = int(env["RESOURCE_SEM_PGID"])
+        raw_active = env.get("RESOURCE_ACTIVE_FILE")
+        active_file = Path(raw_active) if raw_active else None
+        return cls(
+            command=tuple(command_items),
+            result_file=result_file,
+            deadline=deadline,
+            run_id=run_id,
+            allow_immediate=allow_immediate,
+            process_group=process_group,
+            structured_result=structured_result,
+            active_file=active_file,
+        )
+
+
+@dataclass(frozen=True)
+class HistoryEvent:
+    schema_version: int
+    timestamp: str
+    run_id: str
+    reason: RunReason
+    exit_code: int
+    command_started: bool | None
+    pressure: PressureLabel | None
+    blocked_pressure: PressureLabel | None
+    timeout_seconds: float
+    wait_ms: int | None
+    slot_wait_ms: int | None
+    memory_wait_ms: int | None
+    run_ms: int | None
+
+    def to_dict(self) -> HistoryEventDict:
+        return {
+            "schema_version": self.schema_version,
+            "timestamp": self.timestamp,
+            "run_id": self.run_id,
+            "reason": self.reason,
+            "exit_code": self.exit_code,
+            "command_started": self.command_started,
+            "pressure": self.pressure,
+            "blocked_pressure": self.blocked_pressure,
+            "timeout_seconds": self.timeout_seconds,
+            "wait_ms": self.wait_ms,
+            "slot_wait_ms": self.slot_wait_ms,
+            "memory_wait_ms": self.memory_wait_ms,
+            "run_ms": self.run_ms,
+        }
+
+
+@dataclass(frozen=True)
+class HistorySegment:
+    day: str
+    is_numbered: bool
+    sequence: int | None
+    path: Path
+    size: int
+
+
+@dataclass(frozen=True)
+class HistoryRetentionPlan:
+    cutoff_day: str
+    expired_paths: tuple[Path, ...]
+    evicted_paths: tuple[Path, ...]
+    target_filename: str
+
+
+@dataclass(frozen=True)
+class SlotExecutionOutcome:
+    spawn_failed: bool = False
+    returncode: int | None = None
+    interrupted_signal: int | None = None
+
+
+@dataclass(frozen=True)
+class GuardOutcome:
+    exit_code: int
+    progress: GuardProgress
+    legacy_diagnostic: str | None = None
+    running_state_warning: bool = False
+
+
+@dataclass(frozen=True)
+class RunOutcome:
+    exit_code: int
+    event: HistoryEvent | None = None
+    preflight_error: PreflightError | None = None
+    history_write_failed: bool = False
+
+
+def parse_pressure_level(raw: str) -> PressureReading:
     try:
-        raw = _check_output(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"])
         level = int(raw.strip())
-    except (SensorError, ValueError):
-        return None, "unknown"
-    return level, PRESSURE.get(level, "unknown")
+    except ValueError:
+        return PressureReading(level=None, label="unknown")
+    return PressureReading(level=level, label=PRESSURE_BY_LEVEL.get(level, "unknown"))
 
 
-def _number_with_unit(value: str) -> int:
+def parse_size_with_unit(value: str) -> int:
     match = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGT]?)\s*", value, re.I)
     if not match:
         raise ValueError(value)
@@ -77,17 +563,17 @@ def _number_with_unit(value: str) -> int:
     return int(float(match.group(1)) * multiplier[match.group(2).upper()])
 
 
-def swap_used_bytes() -> int | None:
+def parse_swap_used_bytes(raw: str) -> int | None:
+    match = re.search(r"\bused\s*=\s*([0-9.]+\s*[KMGT]?)", raw, re.I)
+    if not match:
+        return None
     try:
-        raw = _check_output(["/usr/sbin/sysctl", "-n", "vm.swapusage"])
-        match = re.search(r"\bused\s*=\s*([0-9.]+\s*[KMGT]?)", raw, re.I)
-        return _number_with_unit(match.group(1)) if match else None
-    except (SensorError, ValueError):
+        return parse_size_with_unit(match.group(1))
+    except ValueError:
         return None
 
 
-def _vm_counters() -> dict[str, int]:
-    raw = _check_output(["/usr/bin/vm_stat"])
+def parse_vm_counters(raw: str) -> dict[str, int]:
     counters: dict[str, int] = {}
     for label in ("Pageouts", "Swapouts"):
         match = re.search(rf"^{label}:\s+([0-9]+)\.\s*$", raw, re.M)
@@ -98,116 +584,50 @@ def _vm_counters() -> dict[str, int]:
     return counters
 
 
-def swap_activity(sample_seconds: float = 0.35) -> dict[str, float] | None:
-    try:
-        first = _vm_counters()
-        started = time.monotonic()
-        time.sleep(sample_seconds)
-        second = _vm_counters()
-        elapsed = max(time.monotonic() - started, 0.001)
-    except SensorError:
-        return None
+def compute_swap_activity(
+    first: Mapping[str, int],
+    second: Mapping[str, int],
+    elapsed: float,
+) -> dict[str, float]:
+    safe_elapsed = max(elapsed, 0.001)
     return {
-        f"{name}_per_second": max(0, second.get(name, 0) - value) / elapsed
+        f"{name}_per_second": max(0, second.get(name, 0) - value) / safe_elapsed
         for name, value in first.items()
     }
 
 
-def _read_active_raw() -> dict[str, Any] | None:
-    try:
-        data = json.loads(ACTIVE_FILE.read_text(encoding="utf-8"))
-        os.kill(int(data["pid"]), 0)
-        return data
-    except (OSError, ValueError, KeyError, json.JSONDecodeError, TypeError):
-        return None
+def is_memory_pressure_allowed(label: PressureLabel) -> bool:
+    return label == "normal"
 
 
-def _read_active() -> dict[str, Any] | None:
-    data = _read_active_raw()
-    if data is None:
-        return None
-    return {key: data[key] for key in ("pid", "executable", "state", "started_at")}
-
-
-def status_snapshot(sample_seconds: float = 0.35, *, fast: bool = False) -> dict[str, Any]:
-    level, label = memory_pressure()
-    load = os.getloadavg()
-    cores = os.cpu_count()
-    active = _read_active()
-    memory_allows = label == "normal"
+def decide_admission(pressure: PressureReading, active: ActiveJob | None) -> AdmissionDecision:
+    memory_allows = is_memory_pressure_allowed(pressure.label)
     allowed = memory_allows and active is None
     if active is not None:
         reason = "heavy_slot_occupied"
     else:
-        reason = "memory_pressure_normal" if memory_allows else f"memory_pressure_{label}"
-    return {
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "admission": {
-            "heavy_job_allowed": allowed,
-            "memory_allows_start": memory_allows,
-            "reason": reason,
-        },
-        "memory": {
-            "pressure_level": level,
-            "pressure": label,
-            "swap_used_bytes": swap_used_bytes(),
-            "swap_activity": None if fast else swap_activity(sample_seconds),
-        },
-        "cpu": {
-            "logical_cores": cores,
-            "load_average": {"1m": load[0], "5m": load[1], "15m": load[2]},
-        },
-        "runner": {"parallel_limit": 1, "active": active},
-    }
-
-
-def _state_dir() -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(STATE_DIR, 0o700)
-
-
-def _write_active(command: list[str], state: str, run_id: str, pid: int | None = None) -> None:
-    _state_dir()
-    payload = {
-        "pid": os.getpid() if pid is None else pid,
-        "executable": Path(command[0]).name,
-        "state": state,
-        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "run_id": run_id,
-    }
-    fd, temporary = tempfile.mkstemp(prefix=".active.", dir=STATE_DIR)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            json.dump(payload, stream)
-        os.replace(temporary, ACTIVE_FILE)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-
-
-def _clear_active(run_id: str) -> None:
-    try:
-        current = json.loads(ACTIVE_FILE.read_text(encoding="utf-8"))
-        if current.get("run_id") == run_id:
-            ACTIVE_FILE.unlink()
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        pass
-
-
-def _limited_environment() -> dict[str, str]:
-    environment = os.environ.copy()
-    internal = (
-        "RESOURCE_COMMAND_JSON", "RESOURCE_RESULT_FILE", "RESOURCE_DEADLINE",
-        "RESOURCE_RESULT_VERSION",
-        "RESOURCE_RUN_ID", "RESOURCE_ALLOW_IMMEDIATE", "RESOURCE_ACTIVE_FILE",
-        "RESOURCE_CALLER_PARALLEL_HOME", "RESOURCE_CALLER_PARALLEL_HOME_SET",
-        "RESOURCE_SEM_PGID",
+        reason = "memory_pressure_normal" if memory_allows else f"memory_pressure_{pressure.label}"
+    return AdmissionDecision(
+        heavy_job_allowed=allowed,
+        memory_allows_start=memory_allows,
+        reason=reason,
     )
-    for name in internal:
+
+
+def normalize_exit_code(code: int) -> int:
+    return 128 + abs(code) if code < 0 else code
+
+
+def signal_exit_code(signum: int) -> int:
+    return 128 + signum
+
+
+def compute_worker_env(base_env: Mapping[str, str]) -> dict[str, str]:
+    environment = dict(base_env)
+    for name in INTERNAL_ENV_KEYS:
         environment.pop(name, None)
-    if os.environ.get("RESOURCE_CALLER_PARALLEL_HOME_SET") == "1":
-        environment["PARALLEL_HOME"] = os.environ.get("RESOURCE_CALLER_PARALLEL_HOME", "")
+    if base_env.get("RESOURCE_CALLER_PARALLEL_HOME_SET") == "1":
+        environment["PARALLEL_HOME"] = base_env.get("RESOURCE_CALLER_PARALLEL_HOME", "")
     else:
         environment.pop("PARALLEL_HOME", None)
     environment["RESOURCE_RUN_ACTIVE"] = "1"
@@ -221,366 +641,1123 @@ def _limited_environment() -> dict[str, str]:
     return environment
 
 
-def _write_result(result_file: Path, result: dict[str, Any], structured: bool = True) -> None:
-    if not structured and "code" not in result:
-        return
-    temporary = result_file.with_name(result_file.name + ".pending")
-    fd = os.open(temporary, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="ascii") as stream:
-        json.dump(result if structured else result["code"], stream)
-    temporary.replace(result_file)
-
-
-def _elapsed_ms(started: float, ended: float) -> int:
+def elapsed_ms(started: float, ended: float) -> int:
     return max(0, round((ended - started) * 1000))
 
 
-def _migrate_history(cutoff: str) -> None:
-    for name in ("history.v1.previous.jsonl", "history.v1.jsonl"):
-        path = STATE_DIR / name
-        if not path.exists():
+def resolve_command_started(progress: GuardProgress) -> bool | None:
+    if progress.started is not None:
+        return True
+    if progress.command_started == "true":
+        return True
+    if progress.command_started == "unknown":
+        return None
+    return False
+
+
+def build_history_event(
+    run_id: str,
+    submitted: float,
+    wait_timeout: float,
+    progress: GuardProgress,
+    now_mono: float,
+    now_utc: datetime,
+) -> HistoryEvent:
+    reason: RunReason = progress.reason if progress.reason is not None else "runner_error"
+    raw_code = progress.code if progress.code is not None else int(ExitCode.RUNNER_ERROR)
+    code = normalize_exit_code(raw_code)
+    acquired = progress.acquired
+    started = progress.started
+    decided = progress.decided if progress.decided is not None else now_mono
+    slot_wait_ended = decided if reason == "slot_timeout" else acquired
+    timestamp = now_utc.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return HistoryEvent(
+        schema_version=SCHEMA_VERSION,
+        timestamp=timestamp,
+        run_id=run_id,
+        reason=reason,
+        exit_code=code,
+        command_started=resolve_command_started(progress),
+        pressure=progress.pressure,
+        blocked_pressure=progress.blocked_pressure,
+        timeout_seconds=wait_timeout,
+        wait_ms=elapsed_ms(submitted, decided) if reason != "legacy_result" else None,
+        slot_wait_ms=elapsed_ms(submitted, slot_wait_ended) if slot_wait_ended is not None else None,
+        memory_wait_ms=elapsed_ms(acquired, decided) if acquired is not None else None,
+        run_ms=elapsed_ms(started, progress.finished if progress.finished is not None else now_mono)
+        if started is not None
+        else None,
+    )
+
+
+def parse_legacy_history_by_day(data: bytes, cutoff_day: str) -> dict[str, list[bytes]]:
+    days: dict[str, list[bytes]] = {}
+    for line in data.splitlines():
+        try:
+            raw_line: object = json.loads(line)
+        except (ValueError, TypeError):
             continue
-        data = path.read_bytes()
-        content_id = hashlib.sha256(data).hexdigest()
-        days: dict[str, list[bytes]] = {}
-        for line in data.splitlines():
-            try:
-                stamp = json.loads(line)["timestamp"]
-                day = datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(timezone.utc).date().isoformat()
-            except (ValueError, KeyError, TypeError, AttributeError):
-                continue
-            if day >= cutoff:
-                days.setdefault(day, []).append(line)
-        for day, lines in days.items():
-            target = STATE_DIR / f"history.v1.{day}.legacy-{content_id}.jsonl"
-            temporary = target.with_suffix(".pending")
-            fd = os.open(temporary, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(b"\n".join(lines) + b"\n")
-            temporary.replace(target)
-        path.unlink()
+        parsed = _as_json_dict(raw_line)
+        if parsed is None:
+            continue
+        stamp = parsed.get("timestamp")
+        if not isinstance(stamp, str):
+            continue
+        try:
+            day = (
+                datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                .astimezone(timezone.utc)
+                .date()
+                .isoformat()
+            )
+        except ValueError:
+            continue
+        if day >= cutoff_day:
+            days.setdefault(day, []).append(line)
+    return days
 
 
-def _append_history(event: dict[str, Any]) -> None:
-    today = date.fromisoformat(event["timestamp"][:10])
+def plan_history_retention(
+    segments: Sequence[HistorySegment],
+    today: date,
+    new_record_bytes: int,
+    *,
+    history_days: int = HISTORY_DAYS,
+    segment_max_bytes: int = HISTORY_SEGMENT_BYTES,
+    total_max_bytes: int = HISTORY_MAX_BYTES,
+) -> HistoryRetentionPlan:
     day = today.isoformat()
-    cutoff = (today - timedelta(days=HISTORY_DAYS - 1)).isoformat()
-    lock_path = STATE_DIR / "history.v1.lock"
-    data = (json.dumps(event, separators=(",", ":")) + "\n").encode("ascii")
-    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_WRONLY, 0o600), "wb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        _migrate_history(cutoff)
-        segments: list[tuple[str, bool, Path, int]] = []
-        sequence = 0
-        for path in sorted(STATE_DIR.glob("history.v1.*.jsonl")):
-            match = HISTORY_NAME.fullmatch(path.name)
-            if match is None:
-                continue
-            segment_day, suffix = match.groups()
-            if segment_day < cutoff:
-                path.unlink()
-                continue
-            size = path.stat().st_size
-            segments.append((segment_day, suffix.isdecimal(), path, size))
-            if segment_day == day and suffix.isdecimal():
-                sequence = int(suffix)
-                if size + len(data) > HISTORY_SEGMENT_BYTES:
-                    sequence += 1
-        total = sum(size for _, _, _, size in segments)
-        for _, _, oldest, size in sorted(segments):
-            if total + len(data) <= HISTORY_MAX_BYTES:
-                break
-            oldest.unlink()
-            total -= size
-        path = STATE_DIR / f"history.v1.{day}.{sequence:06d}.jsonl"
-        with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600), "ab") as log:
-            log.write(data)
+    cutoff_day = (today - timedelta(days=history_days - 1)).isoformat()
+    ordered = sorted(segments, key=lambda seg: (seg.day, seg.is_numbered, seg.path))
+    expired: list[Path] = []
+    active_segments: list[HistorySegment] = []
+    sequence = 0
+    for seg in ordered:
+        if seg.day < cutoff_day:
+            expired.append(seg.path)
+            continue
+        active_segments.append(seg)
+        if seg.day == day and seg.is_numbered and seg.sequence is not None:
+            sequence = seg.sequence
+            if seg.size + new_record_bytes > segment_max_bytes:
+                sequence += 1
+    total = sum(seg.size for seg in active_segments)
+    evicted: list[Path] = []
+    for seg in active_segments:
+        if total + new_record_bytes <= total_max_bytes:
+            break
+        evicted.append(seg.path)
+        total -= seg.size
+    return HistoryRetentionPlan(
+        cutoff_day=cutoff_day,
+        expired_paths=tuple(expired),
+        evicted_paths=tuple(evicted),
+        target_filename=f"history.v1.{day}.{sequence:06d}.jsonl",
+    )
 
 
-def _finish_run(
-    run_id: str, submitted: float, wait_timeout: float, result: dict[str, Any],
-) -> int:
-    now = time.monotonic()
-    acquired = result.get("acquired")
-    started = result.get("started")
-    decided = result.get("decided", now)
-    reason = result["reason"]
-    slot_wait_ended = acquired
-    if reason == "slot_timeout":
-        slot_wait_ended = decided
-    code = result["code"]
-    if code < 0:
-        code = 128 + abs(code)
-    event = {
-        "schema_version": 1,
-        "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-        "run_id": run_id,
-        "reason": reason,
-        "exit_code": code,
-        "command_started": True if started is not None else result.get("command_started", False),
-        "pressure": result.get("pressure"),
-        "blocked_pressure": result.get("blocked_pressure"),
-        "timeout_seconds": wait_timeout,
-        "wait_ms": _elapsed_ms(submitted, decided) if reason != "legacy_result" else None,
-        "slot_wait_ms": _elapsed_ms(submitted, slot_wait_ended) if slot_wait_ended is not None else None,
-        "memory_wait_ms": _elapsed_ms(acquired, decided) if acquired is not None else None,
-        "run_ms": _elapsed_ms(started, result.get("finished", now)) if started is not None else None,
-    }
-    timeout_messages = {
-        "slot_timeout": "shared slot wait timed out",
-        "memory_timeout": f"memory pressure is {event['pressure']}",
-        "admission_timeout": "wait timeout expired before launch",
-    }
-    if reason in timeout_messages:
-        print(
-            f"resource: heavy job not started: {timeout_messages[reason]} "
-            f"(waited {event['wait_ms'] / 1000:.3f}s)",
-            file=sys.stderr,
+# ============================================================================
+# Section 2: Ports (Dependency Inversion Interfaces)
+# ============================================================================
+
+class ClockPort(Protocol):
+    def monotonic(self) -> float: ...
+    def utc_now(self) -> datetime: ...
+    def local_timestamp(self) -> str: ...
+    def sleep(self, seconds: float) -> None: ...
+
+
+class MetricsPort(Protocol):
+    def memory_pressure(self) -> PressureReading: ...
+    def swap_used_bytes(self) -> int | None: ...
+    def swap_activity(
+        self,
+        sample_seconds: float = DEFAULT_SWAP_SAMPLE_SECONDS,
+    ) -> dict[str, float] | None: ...
+    def cpu_snapshot(self) -> CpuSnapshot: ...
+
+
+class StateStorePort(Protocol):
+    @property
+    def active_file_path(self) -> Path: ...
+    def ensure_ready(self) -> None: ...
+    def read_active(self) -> ActiveJob | None: ...
+    def write_active(
+        self,
+        command: Sequence[str],
+        state: ActiveState,
+        run_id: str,
+        started_at: str,
+        pid: int | None = None,
+    ) -> None: ...
+    def clear_active(self, run_id: str) -> None: ...
+    def create_result_path(self) -> Path: ...
+    def cleanup_result_path(self, result_file: Path) -> None: ...
+    def write_guard_result(
+        self,
+        result_file: Path,
+        progress: GuardProgress,
+        structured: bool = True,
+    ) -> None: ...
+    def read_guard_result(self, result_file: Path) -> tuple[GuardProgress, bool]: ...
+    def append_history(self, event: HistoryEvent) -> None: ...
+
+
+class RunningProcessPort(Protocol):
+    def poll(self) -> int | None: ...
+    def send_signal(self, sig: int) -> None: ...
+    def wait(self) -> int: ...
+
+
+class ProcessPort(Protocol):
+    def rejoin_process_group(self, process_group: int) -> bool: ...
+    def spawn(self, command: Sequence[str], env: Mapping[str, str]) -> RunningProcessPort: ...
+
+
+class SlotRunnerPort(Protocol):
+    def is_available(self) -> bool: ...
+    def run_in_slot(
+        self,
+        invocation: GuardInvocation,
+        wait_timeout: float,
+        caller_env: Mapping[str, str],
+    ) -> SlotExecutionOutcome: ...
+    def is_slot_timeout(self, returncode: int | None, result_missing: bool) -> bool: ...
+
+
+# ============================================================================
+# Section 3: Application Use Cases
+# (Depends only on Section 1 Domain & Section 2 Ports; never prints)
+# ============================================================================
+
+@dataclass
+class _SignalState:
+    signum: int | None = None
+
+    def set(self, signum: int) -> None:
+        self.signum = signum
+
+    def current(self) -> int | None:
+        return self.signum
+
+
+@dataclass
+class _ChildRef:
+    process: RunningProcessPort | None = None
+
+    def set(self, process: RunningProcessPort) -> None:
+        self.process = process
+
+    def get(self) -> RunningProcessPort | None:
+        return self.process
+
+
+def get_status_snapshot(
+    metrics: MetricsPort,
+    store: StateStorePort,
+    clock: ClockPort,
+    *,
+    sample_seconds: float = DEFAULT_SWAP_SAMPLE_SECONDS,
+    fast: bool = False,
+) -> StatusSnapshot:
+    pressure = metrics.memory_pressure()
+    active = store.read_active()
+    admission = decide_admission(pressure, active)
+    return StatusSnapshot(
+        timestamp=clock.local_timestamp(),
+        admission=admission,
+        pressure=pressure,
+        swap_used_bytes=metrics.swap_used_bytes(),
+        swap_activity=None if fast else metrics.swap_activity(sample_seconds),
+        cpu=metrics.cpu_snapshot(),
+        parallel_limit=PARALLEL_LIMIT,
+        active=active,
+    )
+
+
+def execute_guarded_command(
+    invocation: GuardInvocation,
+    metrics: MetricsPort,
+    store: StateStorePort,
+    process_port: ProcessPort,
+    clock: ClockPort,
+    caller_env: Mapping[str, str],
+    *,
+    install_signal_handlers: bool = True,
+) -> GuardOutcome:
+    progress = GuardProgress(acquired=clock.monotonic())
+
+    def finish(
+        code: int,
+        reason: RunReason,
+        *,
+        running_state_warning: bool = False,
+    ) -> GuardOutcome:
+        final = progress
+        if final.decided is None:
+            final = final.with_updates(decided=clock.monotonic())
+        final = final.with_updates(code=code, reason=reason)
+        legacy_diagnostic: str | None = None
+        if not invocation.structured_result:
+            if reason == "memory_timeout":
+                legacy_diagnostic = f"resource: heavy job not started: memory pressure is {final.pressure}"
+            elif reason == "admission_timeout":
+                legacy_diagnostic = "resource: heavy job not started: wait timeout expired"
+        store.write_guard_result(invocation.result_file, final, invocation.structured_result)
+        return GuardOutcome(
+            exit_code=code,
+            progress=final,
+            legacy_diagnostic=legacy_diagnostic,
+            running_state_warning=running_state_warning,
         )
-    elif reason == "runner_error":
-        print("resource: could not complete the runner protocol", file=sys.stderr)
+
+    if invocation.process_group is not None:
+        if not process_port.rejoin_process_group(invocation.process_group):
+            return finish(int(ExitCode.CANNOT_EXECUTE), "runner_error")
+
+    store.write_guard_result(invocation.result_file, progress, invocation.structured_result)
+    store.write_active(
+        invocation.command,
+        "waiting_for_memory",
+        invocation.run_id,
+        clock.local_timestamp(),
+    )
+
+    child_ref = _ChildRef()
+    sig_state = _SignalState()
+    stop_event = threading.Event()
+    old_handlers: dict[signal.Signals, object] = {}
+
+    if install_signal_handlers:
+        def stop(signum: int, _frame: FrameType | None) -> None:
+            sig_state.set(signum)
+            stop_event.set()
+            running = child_ref.get()
+            if running is not None and running.poll() is None:
+                try:
+                    running.send_signal(signum)
+                except ProcessLookupError:
+                    pass
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            old_handlers[sig] = signal.signal(sig, stop)
+
     try:
-        _append_history(event)
+        while True:
+            reading = metrics.memory_pressure()
+            progress = progress.with_updates(pressure=reading.label)
+            if (caught := sig_state.current()) is not None:
+                return finish(signal_exit_code(caught), "cancelled")
+            if is_memory_pressure_allowed(reading.label):
+                if clock.monotonic() > invocation.deadline and not invocation.allow_immediate:
+                    return finish(int(ExitCode.TIMEOUT), "admission_timeout")
+                break
+            if progress.blocked_pressure != reading.label:
+                progress = progress.with_updates(blocked_pressure=reading.label)
+                store.write_guard_result(invocation.result_file, progress, invocation.structured_result)
+            now = clock.monotonic()
+            if now >= invocation.deadline:
+                return finish(int(ExitCode.TIMEOUT), "memory_timeout")
+            delay = min(5.0, max(0.05, invocation.deadline - now))
+            if install_signal_handlers:
+                stop_event.wait(delay)
+            else:
+                clock.sleep(delay)
+
+        progress = progress.with_updates(decided=clock.monotonic(), command_started="unknown")
+        store.write_guard_result(invocation.result_file, progress, invocation.structured_result)
+        try:
+            # Keep target in the runner's isolated process group so outer cancellation
+            # kills the guard and the entire target tree atomically.
+            child = process_port.spawn(invocation.command, compute_worker_env(caller_env))
+        except FileNotFoundError:
+            progress = progress.with_updates(command_started="false")
+            return finish(int(ExitCode.NOT_FOUND), "spawn_error")
+        except (PermissionError, OSError):
+            progress = progress.with_updates(command_started="false")
+            return finish(int(ExitCode.CANNOT_EXECUTE), "spawn_error")
+
+        child_ref.set(child)
+        progress = progress.with_updates(started=clock.monotonic())
+        running_warning = False
+        try:
+            store.write_guard_result(invocation.result_file, progress, invocation.structured_result)
+            store.write_active(
+                invocation.command,
+                "running",
+                invocation.run_id,
+                clock.local_timestamp(),
+            )
+        except OSError:
+            running_warning = True
+
+        returncode = child.wait()
+        progress = progress.with_updates(finished=clock.monotonic())
+        return finish(returncode, "command_exit", running_state_warning=running_warning)
+    finally:
+        for sig, handler in old_handlers.items():
+            if callable(handler) or isinstance(handler, int):
+                signal.signal(sig, handler)
+        store.clear_active(invocation.run_id)
+
+
+def finalize_run(
+    run_id: str,
+    submitted: float,
+    wait_timeout: float,
+    progress: GuardProgress,
+    store: StateStorePort,
+    clock: ClockPort,
+) -> RunOutcome:
+    event = build_history_event(
+        run_id=run_id,
+        submitted=submitted,
+        wait_timeout=wait_timeout,
+        progress=progress,
+        now_mono=clock.monotonic(),
+        now_utc=clock.utc_now(),
+    )
+    history_write_failed = False
+    try:
+        store.append_history(event)
     except OSError:
-        print("resource: could not write local run history", file=sys.stderr)
-    return code
+        history_write_failed = True
+    return RunOutcome(
+        exit_code=event.exit_code,
+        event=event,
+        history_write_failed=history_write_failed,
+    )
 
 
-def guard_execute(
-    command: list[str], deadline: float, result_file: Path, run_id: str = "direct",
-    allow_immediate: bool = False, process_group: int | None = None,
-    structured_result: bool = True,
-) -> int:
-    timing: dict[str, Any] = {"acquired": time.monotonic()}
+def run_heavy_command(
+    command: Sequence[str],
+    wait_timeout: float,
+    store: StateStorePort,
+    slot_runner: SlotRunnerPort,
+    clock: ClockPort,
+    caller_env: Mapping[str, str],
+    *,
+    run_id: str | None = None,
+) -> RunOutcome:
+    if caller_env.get("RESOURCE_RUN_ACTIVE") == "1":
+        return RunOutcome(exit_code=int(ExitCode.USAGE), preflight_error="nested_invocation")
+    if not slot_runner.is_available():
+        return RunOutcome(exit_code=int(ExitCode.UNAVAILABLE), preflight_error="missing_sem")
 
-    def finish(code: int, reason: str) -> int:
-        timing.setdefault("decided", time.monotonic())
-        if not structured_result and reason == "memory_timeout":
-            print(f"resource: heavy job not started: memory pressure is {timing['pressure']}", file=sys.stderr)
-        if not structured_result and reason == "admission_timeout":
-            print("resource: heavy job not started: wait timeout expired", file=sys.stderr)
-        _write_result(result_file, {**timing, "code": code, "reason": reason}, structured_result)
-        return code
+    store.ensure_ready()
+    submitted = clock.monotonic()
+    result_file = store.create_result_path()
+    effective_run_id = run_id if run_id is not None else uuid.uuid4().hex
+    invocation = GuardInvocation(
+        command=tuple(command),
+        result_file=result_file,
+        deadline=submitted + wait_timeout,
+        run_id=effective_run_id,
+        allow_immediate=(wait_timeout == 0),
+        process_group=None,
+        structured_result=True,
+        active_file=store.active_file_path,
+    )
 
-    if process_group is not None:
+    try:
+        slot_outcome = slot_runner.run_in_slot(invocation, wait_timeout, caller_env)
+        if slot_outcome.spawn_failed:
+            return finalize_run(
+                effective_run_id,
+                submitted,
+                wait_timeout,
+                GuardProgress(code=int(ExitCode.RUNNER_ERROR), reason="runner_error"),
+                store,
+                clock,
+            )
+
+        progress, missing_result = store.read_guard_result(result_file)
+        if slot_outcome.interrupted_signal is not None:
+            cmd_started = "unknown" if progress.acquired is None else progress.command_started
+            progress = progress.with_updates(
+                code=signal_exit_code(slot_outcome.interrupted_signal),
+                reason="cancelled",
+                command_started=cmd_started,
+            )
+        elif progress.code is None:
+            if slot_runner.is_slot_timeout(slot_outcome.returncode, missing_result):
+                progress = GuardProgress(code=int(ExitCode.TIMEOUT), reason="slot_timeout")
+            else:
+                cmd_started = "unknown" if progress.command_started == "unset" else progress.command_started
+                progress = progress.with_updates(
+                    code=int(ExitCode.RUNNER_ERROR),
+                    reason="runner_error",
+                    command_started=cmd_started,
+                )
+        return finalize_run(effective_run_id, submitted, wait_timeout, progress, store, clock)
+    finally:
+        store.cleanup_result_path(result_file)
+        store.clear_active(effective_run_id)
+
+
+# ============================================================================
+# Section 4: Infrastructure Adapters & Presentation (CLI)
+# ============================================================================
+
+class SystemClock:
+    def monotonic(self) -> float:
+        return time.monotonic()
+
+    def utc_now(self) -> datetime:
+        return datetime.now(timezone.utc)
+
+    def local_timestamp(self) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+
+def _check_output(argv: Sequence[str], timeout: float = 3.0) -> str:
+    try:
+        return subprocess.run(
+            list(argv),
+            check=True,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise SensorError(argv[0]) from exc
+
+
+class MacOSSysctlMetrics:
+    def memory_pressure(self) -> PressureReading:
+        try:
+            raw = _check_output(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"])
+        except SensorError:
+            return PressureReading(level=None, label="unknown")
+        return parse_pressure_level(raw)
+
+    def swap_used_bytes(self) -> int | None:
+        try:
+            raw = _check_output(["/usr/sbin/sysctl", "-n", "vm.swapusage"])
+        except SensorError:
+            return None
+        return parse_swap_used_bytes(raw)
+
+    def swap_activity(
+        self,
+        sample_seconds: float = DEFAULT_SWAP_SAMPLE_SECONDS,
+    ) -> dict[str, float] | None:
+        try:
+            first = parse_vm_counters(_check_output(["/usr/bin/vm_stat"]))
+            started = time.monotonic()
+            time.sleep(sample_seconds)
+            second = parse_vm_counters(_check_output(["/usr/bin/vm_stat"]))
+            elapsed = time.monotonic() - started
+        except SensorError:
+            return None
+        return compute_swap_activity(first, second, elapsed)
+
+    def cpu_snapshot(self) -> CpuSnapshot:
+        load_1m, load_5m, load_15m = os.getloadavg()
+        return CpuSnapshot(
+            logical_cores=os.cpu_count(),
+            load_1m=load_1m,
+            load_5m=load_5m,
+            load_15m=load_15m,
+        )
+
+
+class FileStateStore:
+    def __init__(
+        self,
+        state_dir: Path,
+        active_file: Path | None = None,
+        *,
+        history_days: int = HISTORY_DAYS,
+        segment_bytes: int = HISTORY_SEGMENT_BYTES,
+        max_bytes: int = HISTORY_MAX_BYTES,
+    ) -> None:
+        self.state_dir = state_dir
+        self._active_file = active_file if active_file is not None else state_dir / "active.json"
+        self.history_days = history_days
+        self.segment_bytes = segment_bytes
+        self.max_bytes = max_bytes
+
+    @property
+    def active_file_path(self) -> Path:
+        return self._active_file
+
+    def ensure_ready(self) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.state_dir, 0o700)
+
+    def read_active(self) -> ActiveJob | None:
+        try:
+            raw: object = json.loads(self._active_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+        data = _as_json_dict(raw)
+        if data is None:
+            return None
+        raw_pid = data.get("pid")
+        raw_exec = data.get("executable")
+        raw_state = data.get("state")
+        raw_started = data.get("started_at")
+        raw_run_id = data.get("run_id")
+        if isinstance(raw_pid, bool) or not isinstance(raw_pid, int):
+            return None
+        if not isinstance(raw_exec, str) or not isinstance(raw_started, str):
+            return None
+        if raw_state == "waiting_for_memory":
+            state: ActiveState = "waiting_for_memory"
+        elif raw_state == "running":
+            state = "running"
+        else:
+            return None
+        try:
+            os.kill(raw_pid, 0)
+        except OSError:
+            return None
+        run_id = raw_run_id if isinstance(raw_run_id, str) else None
+        return ActiveJob(
+            pid=raw_pid,
+            executable=raw_exec,
+            state=state,
+            started_at=raw_started,
+            run_id=run_id,
+        )
+
+    def write_active(
+        self,
+        command: Sequence[str],
+        state: ActiveState,
+        run_id: str,
+        started_at: str,
+        pid: int | None = None,
+    ) -> None:
+        self.ensure_ready()
+        job = ActiveJob(
+            pid=os.getpid() if pid is None else pid,
+            executable=Path(command[0]).name,
+            state=state,
+            started_at=started_at,
+            run_id=run_id,
+        )
+        fd, temporary = tempfile.mkstemp(prefix=".active.", dir=self.state_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                json.dump(job.to_file_dict(), stream)
+            os.replace(temporary, self._active_file)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def clear_active(self, run_id: str) -> None:
+        try:
+            raw: object = json.loads(self._active_file.read_text(encoding="utf-8"))
+            data = _as_json_dict(raw)
+            if data is not None and data.get("run_id") == run_id:
+                self._active_file.unlink()
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+
+    def create_result_path(self) -> Path:
+        self.ensure_ready()
+        fd, result_name = tempfile.mkstemp(prefix="result.", dir=self.state_dir)
+        os.close(fd)
+        os.unlink(result_name)
+        return Path(result_name)
+
+    def cleanup_result_path(self, result_file: Path) -> None:
+        result_file.unlink(missing_ok=True)
+        result_file.with_name(result_file.name + ".pending").unlink(missing_ok=True)
+
+    def write_guard_result(
+        self,
+        result_file: Path,
+        progress: GuardProgress,
+        structured: bool = True,
+    ) -> None:
+        if not structured and progress.code is None:
+            return
+        temporary = result_file.with_name(result_file.name + ".pending")
+        fd = os.open(temporary, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as stream:
+            payload: object = progress.to_wire_dict() if structured else progress.code
+            json.dump(payload, stream)
+        temporary.replace(result_file)
+
+    def read_guard_result(self, result_file: Path) -> tuple[GuardProgress, bool]:
+        try:
+            raw: object = json.loads(result_file.read_text(encoding="ascii"))
+        except FileNotFoundError:
+            return GuardProgress(), True
+        except (OSError, ValueError):
+            return GuardProgress(), False
+        if type(raw) is int:
+            # A rollback can send a queued new caller to a legacy guard.
+            return GuardProgress(code=raw, reason="legacy_result", command_started="unknown"), False
+        parsed = _as_json_dict(raw)
+        if parsed is not None:
+            return GuardProgress.from_wire_dict(parsed), False
+        return GuardProgress(), False
+
+    def _migrate_legacy_history(self, cutoff_day: str) -> None:
+        for name in ("history.v1.previous.jsonl", "history.v1.jsonl"):
+            path = self.state_dir / name
+            if not path.exists():
+                continue
+            data = path.read_bytes()
+            content_id = hashlib.sha256(data).hexdigest()
+            days = parse_legacy_history_by_day(data, cutoff_day)
+            for day, lines in days.items():
+                target = self.state_dir / f"history.v1.{day}.legacy-{content_id}.jsonl"
+                temporary = target.with_suffix(".pending")
+                fd = os.open(temporary, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(b"\n".join(lines) + b"\n")
+                temporary.replace(target)
+            path.unlink()
+
+    def append_history(self, event: HistoryEvent) -> None:
+        self.ensure_ready()
+        today = date.fromisoformat(event.timestamp[:10])
+        cutoff_day = (today - timedelta(days=self.history_days - 1)).isoformat()
+        lock_path = self.state_dir / "history.v1.lock"
+        data = (json.dumps(event.to_dict(), separators=(",", ":")) + "\n").encode("ascii")
+        with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_WRONLY, 0o600), "wb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self._migrate_legacy_history(cutoff_day)
+            segments: list[HistorySegment] = []
+            for path in sorted(self.state_dir.glob("history.v1.*.jsonl")):
+                match = HISTORY_NAME.fullmatch(path.name)
+                if match is None:
+                    continue
+                segment_day, suffix = match.groups()
+                is_numbered = suffix.isdecimal()
+                segments.append(
+                    HistorySegment(
+                        day=segment_day,
+                        is_numbered=is_numbered,
+                        sequence=int(suffix) if is_numbered else None,
+                        path=path,
+                        size=path.stat().st_size,
+                    )
+                )
+            plan = plan_history_retention(
+                segments,
+                today,
+                len(data),
+                history_days=self.history_days,
+                segment_max_bytes=self.segment_bytes,
+                total_max_bytes=self.max_bytes,
+            )
+            for expired in plan.expired_paths:
+                expired.unlink()
+            for evicted in plan.evicted_paths:
+                evicted.unlink()
+            target = self.state_dir / plan.target_filename
+            with os.fdopen(os.open(target, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600), "ab") as log:
+                log.write(data)
+
+
+class SystemProcessAdapter:
+    def rejoin_process_group(self, process_group: int) -> bool:
         try:
             # GNU sem gives its job another process group. Rejoin the original
             # isolated group before writing metadata or spawning the target.
             os.setpgid(0, process_group)
         except OSError:
-            return finish(126, "runner_error")
-        if os.getpgrp() != process_group:
-            return finish(126, "runner_error")
-    _write_result(result_file, timing, structured_result)
-    _write_active(command, "waiting_for_memory", run_id)
-    child: subprocess.Popen[bytes] | None = None
-    stop_signal: int | None = None
-    stop_event = threading.Event()
+            return False
+        return os.getpgrp() == process_group
 
-    def stop(signum: int, _frame: object) -> None:
-        nonlocal stop_signal
-        stop_signal = signum
-        stop_event.set()
-        if child is not None and child.poll() is None:
+    def spawn(self, command: Sequence[str], env: Mapping[str, str]) -> RunningProcessPort:
+        return subprocess.Popen(list(command), env=dict(env))
+
+
+class GnuSemSlotRunner:
+    SEM_LAUNCHER: Final[str] = (
+        "import os,sys;"
+        "os.environ['RESOURCE_SEM_PGID']=str(os.getpid());"
+        "os.execvp(sys.argv[1],sys.argv[1:])"
+    )
+
+    def __init__(
+        self,
+        state_dir: Path,
+        active_file: Path | None = None,
+        *,
+        semaphore_id: str = SEMAPHORE_ID,
+        helper_path: Path | None = None,
+        sem_executable: str | None = None,
+    ) -> None:
+        self.state_dir = state_dir
+        self.active_file = active_file if active_file is not None else state_dir / "active.json"
+        self.semaphore_id = semaphore_id
+        self.helper_path = helper_path
+        self.sem_executable = sem_executable
+
+    def _resolve_sem(self) -> str | None:
+        if self.sem_executable is not None:
+            return self.sem_executable
+        return shutil.which("sem")
+
+    def is_available(self) -> bool:
+        return self._resolve_sem() is not None
+
+    def is_slot_timeout(self, returncode: int | None, result_missing: bool) -> bool:
+        # GNU sem returns 1 for a negative semaphore timeout. A real
+        # child exit(1) arrives in the guard result instead.
+        return result_missing and returncode == 1
+
+    def run_in_slot(
+        self,
+        invocation: GuardInvocation,
+        wait_timeout: float,
+        caller_env: Mapping[str, str],
+    ) -> SlotExecutionOutcome:
+        sem = self._resolve_sem()
+        if sem is None:
+            return SlotExecutionOutcome(spawn_failed=True)
+        parallel_home = self.state_dir / "parallel"
+        parallel_home.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(parallel_home, 0o700)
+        environment = dict(caller_env)
+        environment.update(invocation.to_env_updates(caller_env, parallel_home, self.active_file))
+        target_helper = (self.helper_path or Path(__file__)).resolve()
+        sem_invocation = [
+            sem,
+            "--plain",
+            "--fg",
+            "--id",
+            self.semaphore_id,
+            "-j",
+            str(PARALLEL_LIMIT),
+            f"--semaphore-timeout=-{max(1, int(wait_timeout))}",
+            shlex.quote(str(target_helper)),
+            "_guard-exec",
+        ]
+        launcher_cmd = [sys.executable, "-c", self.SEM_LAUNCHER, *sem_invocation]
+        try:
+            process = subprocess.Popen(launcher_cmd, env=environment, start_new_session=True)
+        except OSError:
+            return SlotExecutionOutcome(spawn_failed=True)
+
+        sig_state = _SignalState()
+
+        def stop(signum: int, _frame: FrameType | None) -> None:
+            sig_state.set(signum)
             try:
-                child.send_signal(signum)
+                # GNU sem can keep waiting after SIGTERM. Kill this isolated process
+                # group so neither a queued semaphore nor its command is orphaned.
+                os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
 
-    old_handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
-    try:
-        while True:
-            _, label = memory_pressure()
-            timing["pressure"] = label
-            if stop_signal is not None:
-                return finish(128 + stop_signal, "cancelled")
-            if label == "normal":
-                if time.monotonic() > deadline and not allow_immediate:
-                    return finish(75, "admission_timeout")
-                break
-            if timing.get("blocked_pressure") != label:
-                timing["blocked_pressure"] = label
-                _write_result(result_file, timing, structured_result)
-            if time.monotonic() >= deadline:
-                return finish(75, "memory_timeout")
-            stop_event.wait(min(5.0, max(0.05, deadline - time.monotonic())))
-
-        timing["decided"] = time.monotonic()
-        timing["command_started"] = None
-        _write_result(result_file, timing, structured_result)
+        old_handlers: dict[signal.Signals, object] = {
+            sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)
+        }
         try:
-            # Keep the target in GNU sem's isolated process group. The outer
-            # runner can then cancel sem, this guard, and the whole target tree
-            # atomically, including the spawn/metadata gap below.
-            child = subprocess.Popen(command, env=_limited_environment())
-        except FileNotFoundError:
-            timing["command_started"] = False
-            return finish(127, "spawn_error")
-        except (PermissionError, OSError):
-            timing["command_started"] = False
-            return finish(126, "spawn_error")
-        timing["started"] = time.monotonic()
-        try:
-            _write_result(result_file, timing, structured_result)
-            _write_active(command, "running", run_id)
-        except OSError:
-            print("resource: could not update running state", file=sys.stderr)
-        returncode = child.wait()
-        timing["finished"] = time.monotonic()
-        return finish(returncode, "command_exit")
-    finally:
-        for sig, handler in old_handlers.items():
-            signal.signal(sig, handler)
-        _clear_active(run_id)
+            process.wait()
+        finally:
+            for sig, handler in old_handlers.items():
+                if callable(handler) or isinstance(handler, int):
+                    signal.signal(sig, handler)
+        return SlotExecutionOutcome(
+            returncode=process.returncode,
+            interrupted_signal=sig_state.current(),
+        )
 
 
-def _internal_guard() -> int:
-    result_file: Path | None = None
-    # A queued caller may enter this guard after its executable is upgraded.
-    structured_result = os.environ.get("RESOURCE_RESULT_VERSION") == "1"
-    try:
-        command = json.loads(os.environ["RESOURCE_COMMAND_JSON"])
-        result_file = Path(os.environ["RESOURCE_RESULT_FILE"])
-        deadline = float(os.environ["RESOURCE_DEADLINE"])
-        run_id = os.environ["RESOURCE_RUN_ID"]
-        allow_immediate = os.environ.get("RESOURCE_ALLOW_IMMEDIATE") == "1"
-        process_group = int(os.environ["RESOURCE_SEM_PGID"])
-        if not isinstance(command, list) or not command or not all(isinstance(v, str) for v in command):
-            raise ValueError
-    except (KeyError, ValueError, TypeError, json.JSONDecodeError):
-        print("resource: invalid internal invocation", file=sys.stderr)
-        if result_file is not None:
-            try:
-                _write_result(result_file, {"code": 64, "reason": "runner_error"}, structured_result)
-            except OSError:
-                pass
-        return 64
-    return guard_execute(command, deadline, result_file, run_id, allow_immediate, process_group, structured_result)
+# ============================================================================
+# Presentation / CLI Layer
+# ============================================================================
+
+@dataclass(frozen=True)
+class StatusCommand:
+    as_json: bool
+    fast: bool
 
 
-def run_heavy(command: list[str], wait_timeout: float, helper_path: Path | None = None) -> int:
-    if os.environ.get("RESOURCE_RUN_ACTIVE") == "1":
-        print("resource: nested heavy runner invocation is not allowed", file=sys.stderr)
-        return 64
-    sem = shutil.which("sem")
-    if sem is None:
-        print("resource: GNU sem is required", file=sys.stderr)
-        return 69
-    _state_dir()
-    submitted = time.monotonic()
-    fd, result_name = tempfile.mkstemp(prefix="result.", dir=STATE_DIR)
-    os.close(fd)
-    os.unlink(result_name)
-    result_file = Path(result_name)
-    run_id = uuid.uuid4().hex
-    parallel_home = STATE_DIR / "parallel"
-    parallel_home.mkdir(mode=0o700, exist_ok=True)
-    os.chmod(parallel_home, 0o700)
-    environment = os.environ.copy()
-    environment.update({
-        "RESOURCE_COMMAND_JSON": json.dumps(command),
-        "RESOURCE_RESULT_FILE": str(result_file),
-        "RESOURCE_RESULT_VERSION": "1",
-        "RESOURCE_DEADLINE": str(submitted + wait_timeout),
-        "RESOURCE_RUN_ID": run_id,
-        "RESOURCE_ALLOW_IMMEDIATE": "1" if wait_timeout == 0 else "0",
-        "RESOURCE_ACTIVE_FILE": str(ACTIVE_FILE),
-        "RESOURCE_CALLER_PARALLEL_HOME_SET": "1" if "PARALLEL_HOME" in os.environ else "0",
-        "RESOURCE_CALLER_PARALLEL_HOME": os.environ.get("PARALLEL_HOME", ""),
-        "PARALLEL_HOME": str(parallel_home),
-    })
-    sem_invocation = [
-        sem, "--plain", "--fg", "--id", SEMAPHORE_ID, "-j", "1",
-        f"--semaphore-timeout=-{max(1, int(wait_timeout))}",
-        shlex.quote(str((helper_path or Path(__file__)).resolve())), "_guard-exec",
-    ]
-    invocation = [sys.executable, "-c", SEM_LAUNCHER, *sem_invocation]
-    try:
-        process = subprocess.Popen(invocation, env=environment, start_new_session=True)
-    except OSError:
-        return _finish_run(run_id, submitted, wait_timeout, {"code": 70, "reason": "runner_error"})
-    interrupted: int | None = None
-
-    def stop(signum: int, _frame: object) -> None:
-        nonlocal interrupted
-        interrupted = signum
-        try:
-            # GNU sem can keep waiting after SIGTERM. Kill this isolated process
-            # group so neither a queued semaphore nor its command is orphaned.
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
-    old_handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
-    try:
-        process.wait()
-        missing_result = False
-        try:
-            result = json.loads(result_file.read_text(encoding="ascii"))
-            if type(result) is int:
-                # A rollback can send a queued new caller to a legacy guard.
-                result = {"code": result, "reason": "legacy_result", "command_started": None}
-            elif not isinstance(result, dict):
-                result = {}
-        except FileNotFoundError:
-            missing_result = True
-            result = {}
-        except (OSError, ValueError):
-            result = {}
-        if interrupted is not None:
-            result.update(code=128 + interrupted, reason="cancelled")
-            if "acquired" not in result:
-                result["command_started"] = None
-        elif "code" not in result:
-            # GNU sem returns 1 for a negative semaphore timeout. A real
-            # child exit(1) arrives in the guard result instead.
-            if missing_result and process.returncode == 1:
-                result = {"code": 75, "reason": "slot_timeout"}
-            else:
-                result.update(code=70, reason="runner_error")
-                result.setdefault("command_started", None)
-        return _finish_run(run_id, submitted, wait_timeout, result)
-    finally:
-        for sig, handler in old_handlers.items():
-            signal.signal(sig, handler)
-        result_file.unlink(missing_ok=True)
-        result_file.with_name(result_file.name + ".pending").unlink(missing_ok=True)
-        _clear_active(run_id)
+@dataclass(frozen=True)
+class RunCommand:
+    wait_timeout: float
+    command: tuple[str, ...]
 
 
-def parser() -> argparse.ArgumentParser:
-    top = argparse.ArgumentParser(prog="resource", description="Inspect Mac pressure and serialize heavy commands.")
+@dataclass(frozen=True)
+class InternalGuardCommand:
+    pass
+
+
+ParsedCliCommand = StatusCommand | RunCommand | InternalGuardCommand
+
+
+def build_parser() -> argparse.ArgumentParser:
+    top = argparse.ArgumentParser(
+        prog="resource",
+        description="Inspect Mac pressure and serialize heavy commands.",
+    )
     commands = top.add_subparsers(dest="action", required=True)
     status = commands.add_parser("status", help="print a read-only resource snapshot")
     status.add_argument("--json", action="store_true", help="print machine-readable JSON")
     status.add_argument("--fast", action="store_true", help="skip sampling swap activity")
     run = commands.add_parser("run", help="run one heavy command through the shared Mac-wide slot")
-    run.add_argument("--wait-timeout", type=float, default=300.0, metavar="SECONDS")
+    run.add_argument("--wait-timeout", type=float, default=DEFAULT_WAIT_TIMEOUT_SECONDS, metavar="SECONDS")
     run.add_argument("command", nargs=argparse.REMAINDER)
     return top
 
 
-def main(argv: list[str] | None = None) -> int:
-    effective_argv = sys.argv[1:] if argv is None else argv
-    if effective_argv == ["_guard-exec"]:
-        return _internal_guard()
-    arguments = parser().parse_args(effective_argv)
-    if arguments.action == "status":
-        snapshot = status_snapshot(fast=arguments.fast)
-        if arguments.json:
-            print(json.dumps(snapshot, sort_keys=True))
-        else:
-            print(f"memory={snapshot['memory']['pressure']} heavy_job_allowed={str(snapshot['admission']['heavy_job_allowed']).lower()}")
-            print(f"load_1m={snapshot['cpu']['load_average']['1m']:.2f} active={snapshot['runner']['active'] or 'none'}")
-        return 0
-    if not math.isfinite(arguments.wait_timeout) or arguments.wait_timeout < 0:
-        parser().error("--wait-timeout must be a finite non-negative number")
-    command = arguments.command
+def parse_cli_args(argv: Sequence[str]) -> ParsedCliCommand:
+    effective = list(argv)
+    if effective == ["_guard-exec"]:
+        return InternalGuardCommand()
+    cli_parser = build_parser()
+    arguments = cli_parser.parse_args(effective)
+    action: object = getattr(arguments, "action", None)
+    if action == "status":
+        as_json = bool(getattr(arguments, "json", False))
+        fast = bool(getattr(arguments, "fast", False))
+        return StatusCommand(as_json=as_json, fast=fast)
+    wait_timeout_raw: object = getattr(arguments, "wait_timeout", None)
+    if not isinstance(wait_timeout_raw, (int, float)) or isinstance(wait_timeout_raw, bool):
+        cli_parser.error("--wait-timeout must be a finite non-negative number")
+    wait_timeout = float(wait_timeout_raw)
+    if not math.isfinite(wait_timeout) or wait_timeout < 0:
+        cli_parser.error("--wait-timeout must be a finite non-negative number")
+    raw_command: object = getattr(arguments, "command", [])
+    command: list[str] = []
+    command_items = _as_object_list(raw_command)
+    if command_items is not None:
+        for item in command_items:
+            if isinstance(item, str):
+                command.append(item)
     if command and command[0] == "--":
         command = command[1:]
     if not command:
-        parser().error("resource run requires a command after --")
-    return run_heavy(command, arguments.wait_timeout)
+        cli_parser.error("resource run requires a command after --")
+    return RunCommand(wait_timeout=wait_timeout, command=tuple(command))
+
+
+def format_status_text(snapshot: StatusSnapshot) -> str:
+    allowed = str(snapshot.admission.heavy_job_allowed).lower()
+    active_payload = snapshot.active.to_public_dict() if snapshot.active is not None else None
+    line1 = f"memory={snapshot.pressure.label} heavy_job_allowed={allowed}"
+    line2 = f"load_1m={snapshot.cpu.load_1m:.2f} active={active_payload or 'none'}"
+    return f"{line1}\n{line2}"
+
+
+def format_guard_diagnostics(outcome: GuardOutcome) -> tuple[str, ...]:
+    messages: list[str] = []
+    if outcome.legacy_diagnostic is not None:
+        messages.append(outcome.legacy_diagnostic)
+    if outcome.running_state_warning:
+        messages.append("resource: could not update running state")
+    return tuple(messages)
+
+
+def format_run_diagnostics(outcome: RunOutcome) -> tuple[str, ...]:
+    if outcome.preflight_error == "nested_invocation":
+        return ("resource: nested heavy runner invocation is not allowed",)
+    if outcome.preflight_error == "missing_sem":
+        return ("resource: GNU sem is required",)
+    messages: list[str] = []
+    if outcome.event is not None:
+        event = outcome.event
+        timeout_messages = {
+            "slot_timeout": "shared slot wait timed out",
+            "memory_timeout": f"memory pressure is {event.pressure}",
+            "admission_timeout": "wait timeout expired before launch",
+        }
+        if event.reason in timeout_messages and event.wait_ms is not None:
+            reason_detail = timeout_messages[event.reason]
+            messages.append(
+                f"resource: heavy job not started: {reason_detail} (waited {event.wait_ms / 1000:.3f}s)"
+            )
+        elif event.reason == "runner_error":
+            messages.append("resource: could not complete the runner protocol")
+    if outcome.history_write_failed:
+        messages.append("resource: could not write local run history")
+    return tuple(messages)
+
+
+def emit_stderr(messages: Sequence[str]) -> None:
+    for message in messages:
+        print(message, file=sys.stderr)
+
+
+def default_store() -> FileStateStore:
+    return FileStateStore(STATE_DIR, ACTIVE_FILE)
+
+
+def run_internal_guard(
+    *,
+    metrics: MetricsPort | None = None,
+    store: StateStorePort | None = None,
+    process_port: ProcessPort | None = None,
+    clock: ClockPort | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    effective_env = os.environ if env is None else env
+    effective_store: StateStorePort
+    structured_result = effective_env.get("RESOURCE_RESULT_VERSION") == RESULT_PROTOCOL_VERSION
+    try:
+        invocation = GuardInvocation.from_env(effective_env)
+    except (KeyError, ValueError, TypeError, json.JSONDecodeError):
+        print("resource: invalid internal invocation", file=sys.stderr)
+        raw_result_file = effective_env.get("RESOURCE_RESULT_FILE")
+        if raw_result_file:
+            fallback_store = store if store is not None else default_store()
+            try:
+                fallback_store.write_guard_result(
+                    Path(raw_result_file),
+                    GuardProgress(code=int(ExitCode.USAGE), reason="runner_error"),
+                    structured_result,
+                )
+            except OSError:
+                pass
+        return int(ExitCode.USAGE)
+
+    if store is not None:
+        effective_store = store
+    elif invocation.active_file is not None:
+        effective_store = FileStateStore(invocation.active_file.parent, invocation.active_file)
+    else:
+        effective_store = default_store()
+
+    outcome = execute_guarded_command(
+        invocation=invocation,
+        metrics=metrics if metrics is not None else MacOSSysctlMetrics(),
+        store=effective_store,
+        process_port=process_port if process_port is not None else SystemProcessAdapter(),
+        clock=clock if clock is not None else SystemClock(),
+        caller_env=effective_env,
+        install_signal_handlers=True,
+    )
+    emit_stderr(format_guard_diagnostics(outcome))
+    return outcome.exit_code
+
+
+# ============================================================================
+# Composition Root & Compatibility Facades
+# ============================================================================
+
+def status_snapshot(
+    sample_seconds: float = DEFAULT_SWAP_SAMPLE_SECONDS,
+    *,
+    fast: bool = False,
+) -> StatusSnapshotDict:
+    return get_status_snapshot(
+        MacOSSysctlMetrics(),
+        default_store(),
+        SystemClock(),
+        sample_seconds=sample_seconds,
+        fast=fast,
+    ).to_dict()
+
+
+def guard_execute(
+    command: list[str],
+    deadline: float,
+    result_file: Path,
+    run_id: str = "direct",
+    allow_immediate: bool = False,
+    process_group: int | None = None,
+    structured_result: bool = True,
+) -> int:
+    invocation = GuardInvocation(
+        command=tuple(command),
+        result_file=result_file,
+        deadline=deadline,
+        run_id=run_id,
+        allow_immediate=allow_immediate,
+        process_group=process_group,
+        structured_result=structured_result,
+        active_file=ACTIVE_FILE,
+    )
+    outcome = execute_guarded_command(
+        invocation=invocation,
+        metrics=MacOSSysctlMetrics(),
+        store=default_store(),
+        process_port=SystemProcessAdapter(),
+        clock=SystemClock(),
+        caller_env=os.environ,
+        install_signal_handlers=True,
+    )
+    emit_stderr(format_guard_diagnostics(outcome))
+    return outcome.exit_code
+
+
+def run_heavy(
+    command: list[str],
+    wait_timeout: float,
+    helper_path: Path | None = None,
+) -> int:
+    store = default_store()
+    slot_runner = GnuSemSlotRunner(STATE_DIR, ACTIVE_FILE, helper_path=helper_path)
+    outcome = run_heavy_command(
+        command=command,
+        wait_timeout=wait_timeout,
+        store=store,
+        slot_runner=slot_runner,
+        clock=SystemClock(),
+        caller_env=os.environ,
+    )
+    emit_stderr(format_run_diagnostics(outcome))
+    return outcome.exit_code
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    metrics: MetricsPort | None = None,
+    store: StateStorePort | None = None,
+    slot_runner: SlotRunnerPort | None = None,
+    process_port: ProcessPort | None = None,
+    clock: ClockPort | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    effective_argv = sys.argv[1:] if argv is None else argv
+    parsed = parse_cli_args(effective_argv)
+    if isinstance(parsed, InternalGuardCommand):
+        return run_internal_guard(
+            metrics=metrics,
+            store=store,
+            process_port=process_port,
+            clock=clock,
+            env=env,
+        )
+    effective_store = store if store is not None else default_store()
+    effective_clock = clock if clock is not None else SystemClock()
+    if isinstance(parsed, StatusCommand):
+        snapshot = get_status_snapshot(
+            metrics if metrics is not None else MacOSSysctlMetrics(),
+            effective_store,
+            effective_clock,
+            fast=parsed.fast,
+        )
+        if parsed.as_json:
+            print(json.dumps(snapshot.to_dict(), sort_keys=True))
+        else:
+            print(format_status_text(snapshot))
+        return int(ExitCode.OK)
+
+    runner_state_dir = effective_store.state_dir if isinstance(effective_store, FileStateStore) else STATE_DIR
+    effective_runner = (
+        slot_runner
+        if slot_runner is not None
+        else GnuSemSlotRunner(runner_state_dir, effective_store.active_file_path)
+    )
+    outcome = run_heavy_command(
+        command=parsed.command,
+        wait_timeout=parsed.wait_timeout,
+        store=effective_store,
+        slot_runner=effective_runner,
+        clock=effective_clock,
+        caller_env=os.environ if env is None else env,
+    )
+    emit_stderr(format_run_diagnostics(outcome))
+    return outcome.exit_code
 
 
 if __name__ == "__main__":

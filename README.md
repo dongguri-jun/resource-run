@@ -45,3 +45,9 @@ python3 -m unittest discover -s tests -v
 ```
 
 메모리 압력 판단, 워커 수 제한, 디렉터리 간 직렬 실행, 대기·실행 중 취소와 종료 코드 전달을 검사합니다.
+
+정적 타입 검사(런타임 외부 의존성 없음, 개발·기여 시 필수 검증)는 `basedpyright`로 실행할 수 있습니다.
+
+```sh
+basedpyright --warnings bin/resource
+```

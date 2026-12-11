@@ -1,0 +1,12 @@
+{
+  "include": [
+    "bin/resource"
+  ],
+  "pythonVersion": "3.10",
+  "pythonPlatform": "Darwin",
+  "typeCheckingMode": "strict",
+  "reportExplicitAny": "error",
+  "reportUnreachable": "error",
+  "reportAny": "none",
+  "reportUnusedCallResult": "none"
+}
