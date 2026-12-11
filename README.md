@@ -8,8 +8,11 @@ macOS, Python 3.10 이상, GNU Parallel이 필요합니다. 먼저 `python3 --ve
 
 ```sh
 ./bin/resource status --json
+./bin/resource status --fast --json
 ./bin/resource run --wait-timeout 300 -- /usr/bin/true
 ```
+
+`status --fast`는 350ms 스왑 활동 표본 수집을 건너뜁니다. 메모리 압력과 공용 슬롯으로 실행 가능 여부를 판단하는 방식은 같고, JSON의 `memory.swap_activity`는 `null`입니다.
 
 사용자 명령으로 설치하려면 아래 명령을 실행하세요. 셸의 PATH에 ~/.local/bin이 포함돼 있어야 합니다. 이미 같은 이름의 명령을 관리하고 있다면 설치 위치를 먼저 확인하세요.
 

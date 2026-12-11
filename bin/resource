@@ -129,7 +129,7 @@ def _read_active() -> dict[str, Any] | None:
     return {key: data[key] for key in ("pid", "executable", "state", "started_at")}
 
 
-def status_snapshot(sample_seconds: float = 0.35) -> dict[str, Any]:
+def status_snapshot(sample_seconds: float = 0.35, *, fast: bool = False) -> dict[str, Any]:
     level, label = memory_pressure()
     load = os.getloadavg()
     cores = os.cpu_count()
@@ -151,7 +151,7 @@ def status_snapshot(sample_seconds: float = 0.35) -> dict[str, Any]:
             "pressure_level": level,
             "pressure": label,
             "swap_used_bytes": swap_used_bytes(),
-            "swap_activity": swap_activity(sample_seconds),
+            "swap_activity": None if fast else swap_activity(sample_seconds),
         },
         "cpu": {
             "logical_cores": cores,
@@ -553,6 +553,7 @@ def parser() -> argparse.ArgumentParser:
     commands = top.add_subparsers(dest="action", required=True)
     status = commands.add_parser("status", help="print a read-only resource snapshot")
     status.add_argument("--json", action="store_true", help="print machine-readable JSON")
+    status.add_argument("--fast", action="store_true", help="skip sampling swap activity")
     run = commands.add_parser("run", help="run one heavy command through the shared Mac-wide slot")
     run.add_argument("--wait-timeout", type=float, default=300.0, metavar="SECONDS")
     run.add_argument("command", nargs=argparse.REMAINDER)
@@ -565,7 +566,7 @@ def main(argv: list[str] | None = None) -> int:
         return _internal_guard()
     arguments = parser().parse_args(effective_argv)
     if arguments.action == "status":
-        snapshot = status_snapshot()
+        snapshot = status_snapshot(fast=arguments.fast)
         if arguments.json:
             print(json.dumps(snapshot, sort_keys=True))
         else:

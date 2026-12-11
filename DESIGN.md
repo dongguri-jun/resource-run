@@ -16,6 +16,7 @@ v0.1은 GNU Parallel의 `sem`과 기존 슬롯 식별자 및 경로를 유지한
 
 ## 구현 간 호환 기준
 
+- `resource status --fast`는 스왑 활동 표본을 수집하지 않는다. JSON 키와 실행 가능 여부 판단은 기본 모드와 같고 `memory.swap_activity`는 `null`이다.
 - 명령 표면은 `resource status --json`과 `resource run --wait-timeout SECONDS -- COMMAND …`다. 상태 JSON의 기존 키와 형식을 유지한다. 대기 시간의 기본값은 300초다. 시작 전 시간 초과는 75, 실행기와 내부 작업 사이의 결과 전달 실패는 70이다. 자식 명령의 종료 코드는 그대로 전달하고, 신호로 종료된 경우에는 `128 + 신호 번호`를 반환한다. 자식도 75로 종료할 수 있으므로, 이 경우 이력의 `reason`은 `command_exit`이다.
 - 혼합 설치에서는 GNU `sem`의 `PARALLEL_HOME=$HOME/Library/Caches/resource-runner/parallel`, 슬롯 ID `codex-resource-heavy-<UID>`, 동시 작업 1개를 유지한다. `active.json`의 `pid`, `executable`, `state`(`waiting_for_memory` 또는 `running`), `started_at`, `run_id`도 유지한다. 대기 중에 설치 파일이 교체될 수 있으므로 새 호출자는 `RESOURCE_RESULT_VERSION=1`로 구조화 결과를 요청한다. 새 작업 실행부는 이 표시가 없는 기존 호출자에게 정수 종료 코드를 쓰며, 새 호출자도 기존 작업 실행부의 정수 종료 코드를 읽을 수 있다.
 - 새 구현은 같은 슬롯에 구버전과 작업을 제출해 겹치지 않는지 검증한다. 압력 경고 시 대기, 종료 코드와 입출력 전달, 실행 중 취소 후 슬롯 재사용도 반복 검증한다.

@@ -1,6 +1,6 @@
 import importlib.util
 from importlib.machinery import SourceFileLoader
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import io
 from datetime import date, timedelta
 import json
@@ -32,6 +32,29 @@ def read_history(root):
 
 
 class ResourceUnitTests(unittest.TestCase):
+    def test_fast_status_skips_sampling_and_preserves_admission_and_json_shape(self):
+        active = {"pid": 123, "executable": "build", "state": "running", "started_at": "now"}
+        scenarios = [((1, "normal"), None), ((2, "warning"), None), ((4, "critical"), None),
+                     ((None, "unknown"), None), ((1, "normal"), active)]
+        for pressure, runner in scenarios:
+            with self.subTest(pressure=pressure, active=runner is not None), \
+                 mock.patch.object(RESOURCE, "memory_pressure", return_value=pressure), \
+                 mock.patch.object(RESOURCE, "_read_active", return_value=runner), \
+                 mock.patch.object(RESOURCE, "swap_used_bytes", return_value=1024), \
+                 mock.patch.object(RESOURCE, "swap_activity", return_value={"swapouts_per_second": 0}) as sampler:
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(RESOURCE.main(["status", "--fast", "--json"]), 0)
+                sampler.assert_not_called()
+                fast = json.loads(output.getvalue())
+                regular = RESOURCE.status_snapshot()
+                sampler.assert_called_once_with(0.35)
+                self.assertEqual(fast["admission"], regular["admission"])
+                self.assertEqual(fast["runner"], regular["runner"])
+                self.assertEqual(fast.keys(), regular.keys())
+                self.assertIsNone(fast["memory"]["swap_activity"])
+                regular["memory"]["swap_activity"] = None
+                self.assertEqual(fast["memory"], regular["memory"])
+
     def test_status_uses_pressure_not_absolute_swap_for_admission(self):
         with mock.patch.object(RESOURCE, "memory_pressure", return_value=(1, "normal")), \
              mock.patch.object(RESOURCE, "swap_used_bytes", return_value=99 * 1024**3), \
