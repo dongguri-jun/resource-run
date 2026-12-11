@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import fcntl
 import json
 import math
 import os
@@ -23,6 +25,7 @@ import uuid
 
 STATE_DIR = Path.home() / "Library" / "Caches" / "resource-runner"
 ACTIVE_FILE = STATE_DIR / "active.json"
+LOG_MAX_BYTES = 1024 * 1024
 SEMAPHORE_ID = f"codex-resource-heavy-{os.getuid()}"
 WORKER_LIMITS = {
     "OMP_NUM_THREADS": 2,
@@ -213,26 +216,100 @@ def _limited_environment() -> dict[str, str]:
     return environment
 
 
-def _write_result(result_file: Path, returncode: int) -> None:
-    result_file.write_text(str(returncode), encoding="ascii")
-    os.chmod(result_file, 0o600)
+def _write_result(result_file: Path, result: dict[str, Any]) -> None:
+    temporary = result_file.with_name(result_file.name + ".pending")
+    fd = os.open(temporary, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as stream:
+        json.dump(result, stream)
+    temporary.replace(result_file)
+
+
+def _elapsed_ms(started: float, ended: float) -> int:
+    return max(0, round((ended - started) * 1000))
+
+
+def _append_history(event: dict[str, Any]) -> None:
+    path = STATE_DIR / "history.v1.jsonl"
+    lock_path = STATE_DIR / "history.v1.lock"
+    data = (json.dumps(event, separators=(",", ":")) + "\n").encode("ascii")
+    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_WRONLY, 0o600), "wb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path.exists() and path.stat().st_size + len(data) > LOG_MAX_BYTES:
+            path.replace(STATE_DIR / "history.v1.previous.jsonl")
+        with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600), "ab") as log:
+            log.write(data)
+
+
+def _finish_run(
+    run_id: str, submitted: float, wait_timeout: float, result: dict[str, Any],
+) -> int:
+    now = time.monotonic()
+    acquired = result.get("acquired")
+    started = result.get("started")
+    decided = result.get("decided", now)
+    reason = result["reason"]
+    slot_wait_ended = acquired
+    if reason == "slot_timeout":
+        slot_wait_ended = decided
+    code = result["code"]
+    if code < 0:
+        code = 128 + abs(code)
+    event = {
+        "schema_version": 1,
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "run_id": run_id,
+        "reason": reason,
+        "exit_code": code,
+        "command_started": True if started is not None else result.get("command_started", False),
+        "pressure": result.get("pressure"),
+        "blocked_pressure": result.get("blocked_pressure"),
+        "timeout_seconds": wait_timeout,
+        "wait_ms": _elapsed_ms(submitted, decided),
+        "slot_wait_ms": _elapsed_ms(submitted, slot_wait_ended) if slot_wait_ended is not None else None,
+        "memory_wait_ms": _elapsed_ms(acquired, decided) if acquired is not None else None,
+        "run_ms": _elapsed_ms(started, result.get("finished", now)) if started is not None else None,
+    }
+    timeout_messages = {
+        "slot_timeout": "shared slot wait timed out",
+        "memory_timeout": f"memory pressure is {event['pressure']}",
+        "admission_timeout": "wait timeout expired before launch",
+    }
+    if reason in timeout_messages:
+        print(
+            f"resource: heavy job not started: {timeout_messages[reason]} "
+            f"(waited {event['wait_ms'] / 1000:.3f}s)",
+            file=sys.stderr,
+        )
+    elif reason == "runner_error":
+        print("resource: could not complete the runner protocol", file=sys.stderr)
+    try:
+        _append_history(event)
+    except OSError:
+        print("resource: could not write local run history", file=sys.stderr)
+    return code
 
 
 def guard_execute(
     command: list[str], deadline: float, result_file: Path, run_id: str = "direct",
     allow_immediate: bool = False, process_group: int | None = None,
 ) -> int:
+    timing: dict[str, Any] = {"acquired": time.monotonic()}
+
+    def finish(code: int, reason: str) -> int:
+        timing.setdefault("decided", time.monotonic())
+        _write_result(result_file, {**timing, "code": code, "reason": reason})
+        return code
+
     if process_group is not None:
         try:
             # GNU sem gives its job another process group. Rejoin the original
             # isolated group before writing metadata or spawning the target.
             os.setpgid(0, process_group)
         except OSError:
-            _write_result(result_file, 126)
-            return 126
+            return finish(126, "runner_error")
         if os.getpgrp() != process_group:
-            _write_result(result_file, 126)
-            return 126
+            return finish(126, "runner_error")
+    _write_result(result_file, timing)
     _write_active(command, "waiting_for_memory", run_id)
     child: subprocess.Popen[bytes] | None = None
     stop_signal: int | None = None
@@ -252,36 +329,43 @@ def guard_execute(
     try:
         while True:
             _, label = memory_pressure()
+            timing["pressure"] = label
+            if stop_signal is not None:
+                return finish(128 + stop_signal, "cancelled")
             if label == "normal":
                 if time.monotonic() > deadline and not allow_immediate:
-                    print("resource: heavy job not started: wait timeout expired", file=sys.stderr)
-                    _write_result(result_file, 75)
-                    return 75
+                    return finish(75, "admission_timeout")
                 break
-            if stop_signal is not None:
-                _write_result(result_file, 128 + stop_signal)
-                return 128 + stop_signal
+            if timing.get("blocked_pressure") != label:
+                timing["blocked_pressure"] = label
+                _write_result(result_file, timing)
             if time.monotonic() >= deadline:
-                print(f"resource: heavy job not started: memory pressure is {label}", file=sys.stderr)
-                _write_result(result_file, 75)
-                return 75
+                return finish(75, "memory_timeout")
             stop_event.wait(min(5.0, max(0.05, deadline - time.monotonic())))
 
+        timing["decided"] = time.monotonic()
+        timing["command_started"] = None
+        _write_result(result_file, timing)
         try:
             # Keep the target in GNU sem's isolated process group. The outer
             # runner can then cancel sem, this guard, and the whole target tree
             # atomically, including the spawn/metadata gap below.
             child = subprocess.Popen(command, env=_limited_environment())
-            _write_active(command, "running", run_id)
         except FileNotFoundError:
-            _write_result(result_file, 127)
-            return 127
+            timing["command_started"] = False
+            return finish(127, "spawn_error")
         except (PermissionError, OSError):
-            _write_result(result_file, 126)
-            return 126
+            timing["command_started"] = False
+            return finish(126, "spawn_error")
+        timing["started"] = time.monotonic()
+        try:
+            _write_result(result_file, timing)
+            _write_active(command, "running", run_id)
+        except OSError:
+            print("resource: could not update running state", file=sys.stderr)
         returncode = child.wait()
-        _write_result(result_file, returncode)
-        return returncode
+        timing["finished"] = time.monotonic()
+        return finish(returncode, "command_exit")
     finally:
         for sig, handler in old_handlers.items():
             signal.signal(sig, handler)
@@ -303,7 +387,7 @@ def _internal_guard() -> int:
         print("resource: invalid internal invocation", file=sys.stderr)
         if result_file is not None:
             try:
-                _write_result(result_file, 64)
+                _write_result(result_file, {"code": 64, "reason": "runner_error"})
             except OSError:
                 pass
         return 64
@@ -319,6 +403,7 @@ def run_heavy(command: list[str], wait_timeout: float, helper_path: Path | None 
         print("resource: GNU sem is required", file=sys.stderr)
         return 69
     _state_dir()
+    submitted = time.monotonic()
     fd, result_name = tempfile.mkstemp(prefix="result.", dir=STATE_DIR)
     os.close(fd)
     os.unlink(result_name)
@@ -331,7 +416,7 @@ def run_heavy(command: list[str], wait_timeout: float, helper_path: Path | None 
     environment.update({
         "RESOURCE_COMMAND_JSON": json.dumps(command),
         "RESOURCE_RESULT_FILE": str(result_file),
-        "RESOURCE_DEADLINE": str(time.monotonic() + wait_timeout),
+        "RESOURCE_DEADLINE": str(submitted + wait_timeout),
         "RESOURCE_RUN_ID": run_id,
         "RESOURCE_ALLOW_IMMEDIATE": "1" if wait_timeout == 0 else "0",
         "RESOURCE_ACTIVE_FILE": str(ACTIVE_FILE),
@@ -345,7 +430,10 @@ def run_heavy(command: list[str], wait_timeout: float, helper_path: Path | None 
         shlex.quote(str((helper_path or Path(__file__)).resolve())), "_guard-exec",
     ]
     invocation = [sys.executable, "-c", SEM_LAUNCHER, *sem_invocation]
-    process = subprocess.Popen(invocation, env=environment, start_new_session=True)
+    try:
+        process = subprocess.Popen(invocation, env=environment, start_new_session=True)
+    except OSError:
+        return _finish_run(run_id, submitted, wait_timeout, {"code": 70, "reason": "runner_error"})
     interrupted: int | None = None
 
     def stop(signum: int, _frame: object) -> None:
@@ -361,20 +449,34 @@ def run_heavy(command: list[str], wait_timeout: float, helper_path: Path | None 
     old_handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         process.wait()
-        if interrupted is not None:
-            return 128 + interrupted
+        missing_result = False
         try:
-            result = int(result_file.read_text(encoding="ascii").strip())
-            return 128 + abs(result) if result < 0 else result
+            result = json.loads(result_file.read_text(encoding="ascii"))
+            if not isinstance(result, dict):
+                result = {}
+        except FileNotFoundError:
+            missing_result = True
+            result = {}
         except (OSError, ValueError):
-            return 75
+            result = {}
+        if interrupted is not None:
+            result.update(code=128 + interrupted, reason="cancelled")
+            if "acquired" not in result:
+                result["command_started"] = None
+        elif "code" not in result:
+            # GNU sem returns 1 for a negative semaphore timeout. A real
+            # child exit(1) arrives in the guard result instead.
+            if missing_result and process.returncode == 1:
+                result = {"code": 75, "reason": "slot_timeout"}
+            else:
+                result.update(code=70, reason="runner_error")
+                result.setdefault("command_started", None)
+        return _finish_run(run_id, submitted, wait_timeout, result)
     finally:
         for sig, handler in old_handlers.items():
             signal.signal(sig, handler)
-        try:
-            result_file.unlink()
-        except FileNotFoundError:
-            pass
+        result_file.unlink(missing_ok=True)
+        result_file.with_name(result_file.name + ".pending").unlink(missing_ok=True)
         _clear_active(run_id)
 
 

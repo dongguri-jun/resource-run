@@ -1,9 +1,12 @@
 import importlib.util
 from importlib.machinery import SourceFileLoader
+from contextlib import redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
 import signal
+import shlex
 import shutil
 import subprocess
 import sys
@@ -79,7 +82,7 @@ class ResourceUnitTests(unittest.TestCase):
             result = Path(directory) / "result"
             code = RESOURCE.guard_execute(["/bin/sh", "-c", "exit 7"], time.monotonic() + 1, result)
             self.assertEqual(code, 7)
-            self.assertEqual(result.read_text(), "7")
+            self.assertEqual(json.loads(result.read_text())["code"], 7)
             self.assertFalse((Path(directory) / "active.json").exists())
 
     def test_guard_preserves_argv_stdin_and_worker_environment(self):
@@ -148,6 +151,26 @@ class ResourceUnitTests(unittest.TestCase):
             code = RESOURCE.guard_execute(["/usr/bin/touch", str(marker)], time.monotonic(), result)
             self.assertEqual(code, 75)
             self.assertFalse(marker.exists())
+            record = json.loads(result.read_text())
+            self.assertEqual(record["reason"], "memory_timeout")
+            self.assertEqual(record["blocked_pressure"], "warning")
+
+    def test_history_rotation_and_failure_do_not_change_command_result(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(RESOURCE, "STATE_DIR", Path(directory)):
+            root = Path(directory)
+            submitted = time.monotonic()
+            result = {"code": 7, "reason": "command_exit", "started": submitted, "decided": submitted}
+            self.assertEqual(RESOURCE._finish_run("first", submitted, 300, result), 7)
+            previous = (root / "history.v1.jsonl").read_bytes()
+            with mock.patch.object(RESOURCE, "LOG_MAX_BYTES", len(previous) + 5):
+                self.assertEqual(RESOURCE._finish_run("second", submitted, 300, result), 7)
+            self.assertEqual((root / "history.v1.previous.jsonl").read_bytes(), previous)
+            self.assertEqual(json.loads((root / "history.v1.jsonl").read_text())["run_id"], "second")
+            self.assertEqual((root / "history.v1.jsonl").stat().st_mode & 0o777, 0o600)
+            with mock.patch.object(RESOURCE, "_append_history", side_effect=OSError), redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(RESOURCE._finish_run("third", submitted, 300, result), 7)
+            self.assertIn("could not write local run history", err.getvalue())
 
     def test_expired_total_wait_blocks_normal_pressure_but_zero_allows_immediate(self):
         with tempfile.TemporaryDirectory() as directory, \
@@ -221,6 +244,12 @@ class ResourceSemIntegrationTests(unittest.TestCase):
     def setUp(self):
         if shutil.which("sem") is None:
             self.skipTest("GNU sem not installed")
+        # The suite can itself be admitted by the installed runner. Each
+        # integration check uses its own temporary semaphore directory.
+        environment = mock.patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("RESOURCE_RUN_ACTIVE", None)
 
     def assert_process_not_running(self, pid):
         deadline = time.monotonic() + 2
@@ -235,7 +264,7 @@ class ResourceSemIntegrationTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail(f"process {pid} remained running with state {state}")
 
-    def _normal_helper(self, root, pause_before_running=False, pause_before_waiting=False):
+    def _normal_helper(self, root, pause_before_running=False, pause_before_waiting=False, pressure=(1, "normal")):
         helper = root / "normal-pressure-resource-helper"
         race_patch = ""
         if pause_before_running:
@@ -267,7 +296,7 @@ class ResourceSemIntegrationTests(unittest.TestCase):
             "module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)\n"
             "module.ACTIVE_FILE=pathlib.Path(os.environ['RESOURCE_ACTIVE_FILE'])\n"
             "module.STATE_DIR=module.ACTIVE_FILE.parent\n"
-            "module.memory_pressure=lambda:(1,'normal')\n"
+            f"module.memory_pressure=lambda:{pressure!r}\n"
             + race_patch +
             "raise SystemExit(module._internal_guard())\n"
         )
@@ -303,14 +332,60 @@ class ResourceSemIntegrationTests(unittest.TestCase):
             self.assertEqual([process.wait() for process in processes], [0, 0])
             lines = log.read_text().splitlines()
             self.assertIn(lines, (["start a", "end a", "start b", "end b"], ["start b", "end b", "start a", "end a"]))
+            history = (root / "state" / "history.v1.jsonl").read_text()
+            records = [json.loads(line) for line in history.splitlines()]
+            self.assertEqual(len({record["run_id"] for record in records}), 2)
+            self.assertTrue(all(record["command_started"] and record["reason"] == "command_exit" for record in records))
+            self.assertNotIn(str(worker), history)
+            self.assertNotIn(str(root), history)
+
+    def test_cli_distinguishes_slot_timeout_memory_timeout_and_child_exit_75(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(RESOURCE, "STATE_DIR", Path(directory)), \
+             mock.patch.object(RESOURCE, "ACTIVE_FILE", Path(directory) / "active.json"):
+            root = Path(directory)
+            marker = root / "must-not-start"
+            command = ["/usr/bin/touch", str(marker)]
+            helper = self._normal_helper(root)
+            sem_home = root / "parallel"
+            sem_home.mkdir(mode=0o700)
+            holder_marker = root / "holder-ran"
+            holder = subprocess.Popen([
+                "sem", "--plain", "--fg", "--id", RESOURCE.SEMAPHORE_ID, "-j", "1",
+                f"touch {shlex.quote(str(holder_marker))} && sleep 4",
+            ], env={**os.environ, "PARALLEL_HOME": str(sem_home)}, start_new_session=True)
+            try:
+                deadline = time.monotonic() + 3
+                while not holder_marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(holder_marker.exists())
+                with redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(RESOURCE.run_heavy(command, 1, helper), 75)
+                self.assertIn("shared slot wait timed out", err.getvalue())
+            finally:
+                holder.wait(timeout=6)
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(RESOURCE.run_heavy(command, 1, self._normal_helper(root, pressure=(2, "warning"))), 75)
+            self.assertIn("memory pressure is warning", err.getvalue())
+            self.assertFalse(marker.exists())
+            self.assertEqual(RESOURCE.run_heavy(["/bin/sh", "-c", "exit 75"], 3, self._normal_helper(root)), 75)
+            records = [json.loads(line) for line in (root / "history.v1.jsonl").read_text().splitlines()]
+            self.assertEqual([r["reason"] for r in records], ["slot_timeout", "memory_timeout", "command_exit"])
+            self.assertEqual([r["command_started"] for r in records], [False, False, True])
+            self.assertIsNone(records[0]["memory_wait_ms"])
+            self.assertGreater(records[1]["memory_wait_ms"], 0)
+            self.assertEqual(records[1]["blocked_pressure"], "warning")
 
     def test_cancelled_waiter_does_not_strand_semaphore(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        environment = {**os.environ, "PARALLEL_HOME": temporary.name}
         identifier = f"resource-cancel-test-{os.getpid()}"
-        holder = subprocess.Popen(["sem", "--fg", "--id", identifier, "-j", "1", "/bin/sleep", "0.6"])
+        holder = subprocess.Popen(["sem", "--fg", "--id", identifier, "-j", "1", "/bin/sleep", "0.6"], env=environment)
         time.sleep(0.1)
         waiter = subprocess.Popen(
             ["sem", "--fg", "--id", identifier, "-j", "1", "/bin/sleep", "10"],
-            start_new_session=True,
+            start_new_session=True, env=environment,
         )
         time.sleep(0.15)
         os.killpg(waiter.pid, signal.SIGKILL)
@@ -318,7 +393,7 @@ class ResourceSemIntegrationTests(unittest.TestCase):
         self.assertEqual(holder.wait(timeout=2), 0)
         recovered = subprocess.run(
             ["sem", "--fg", "--id", identifier, "-j", "1", "/usr/bin/true"],
-            timeout=2,
+            timeout=2, env=environment,
         )
         self.assertEqual(recovered.returncode, 0)
 
@@ -348,9 +423,12 @@ class ResourceSemIntegrationTests(unittest.TestCase):
                 self.assert_process_not_running(pid)
             recovered = subprocess.run(
                 ["sem", "--fg", "--id", RESOURCE.SEMAPHORE_ID, "-j", "1", "/usr/bin/true"],
-                timeout=2,
+                timeout=2, env={**os.environ, "PARALLEL_HOME": str(root / "parallel")},
             )
             self.assertEqual(recovered.returncode, 0)
+            record = json.loads((root / "history.v1.jsonl").read_text())
+            self.assertEqual(record["reason"], "cancelled")
+            self.assertTrue(record["command_started"])
 
     def test_cancellation_during_spawn_metadata_gap_cannot_orphan_child(self):
         with tempfile.TemporaryDirectory() as directory, \
