@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Report macOS resource pressure and serialize heavy local commands."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+import uuid
+
+
+STATE_DIR = Path.home() / "Library" / "Caches" / "resource-runner"
+ACTIVE_FILE = STATE_DIR / "active.json"
+SEMAPHORE_ID = f"codex-resource-heavy-{os.getuid()}"
+WORKER_LIMITS = {
+    "OMP_NUM_THREADS": 2,
+    "OPENBLAS_NUM_THREADS": 2,
+    "MKL_NUM_THREADS": 2,
+    "CMAKE_BUILD_PARALLEL_LEVEL": 2,
+    "CARGO_BUILD_JOBS": 2,
+}
+PRESSURE = {1: "normal", 2: "warning", 4: "critical"}
+SEM_LAUNCHER = (
+    "import os,sys;"
+    "os.environ['RESOURCE_SEM_PGID']=str(os.getpid());"
+    "os.execvp(sys.argv[1],sys.argv[1:])"
+)
+
+
+class SensorError(RuntimeError):
+    pass
+
+
+def _check_output(argv: list[str], timeout: float = 3.0) -> str:
+    try:
+        return subprocess.run(
+            argv, check=True, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=timeout,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise SensorError(argv[0]) from exc
+
+
+def memory_pressure() -> tuple[int | None, str]:
+    try:
+        raw = _check_output(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"])
+        level = int(raw.strip())
+    except (SensorError, ValueError):
+        return None, "unknown"
+    return level, PRESSURE.get(level, "unknown")
+
+
+def _number_with_unit(value: str) -> int:
+    match = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGT]?)\s*", value, re.I)
+    if not match:
+        raise ValueError(value)
+    multiplier = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
+    return int(float(match.group(1)) * multiplier[match.group(2).upper()])
+
+
+def swap_used_bytes() -> int | None:
+    try:
+        raw = _check_output(["/usr/sbin/sysctl", "-n", "vm.swapusage"])
+        match = re.search(r"\bused\s*=\s*([0-9.]+\s*[KMGT]?)", raw, re.I)
+        return _number_with_unit(match.group(1)) if match else None
+    except (SensorError, ValueError):
+        return None
+
+
+def _vm_counters() -> dict[str, int]:
+    raw = _check_output(["/usr/bin/vm_stat"])
+    counters: dict[str, int] = {}
+    for label in ("Pageouts", "Swapouts"):
+        match = re.search(rf"^{label}:\s+([0-9]+)\.\s*$", raw, re.M)
+        if match:
+            counters[label.lower()] = int(match.group(1))
+    if not counters:
+        raise SensorError("vm_stat counters")
+    return counters
+
+
+def swap_activity(sample_seconds: float = 0.35) -> dict[str, float] | None:
+    try:
+        first = _vm_counters()
+        started = time.monotonic()
+        time.sleep(sample_seconds)
+        second = _vm_counters()
+        elapsed = max(time.monotonic() - started, 0.001)
+    except SensorError:
+        return None
+    return {
+        f"{name}_per_second": max(0, second.get(name, 0) - value) / elapsed
+        for name, value in first.items()
+    }
+
+
+def _read_active_raw() -> dict[str, Any] | None:
+    try:
+        data = json.loads(ACTIVE_FILE.read_text(encoding="utf-8"))
+        os.kill(int(data["pid"]), 0)
+        return data
+    except (OSError, ValueError, KeyError, json.JSONDecodeError, TypeError):
+        return None
+
+
+def _read_active() -> dict[str, Any] | None:
+    data = _read_active_raw()
+    if data is None:
+        return None
+    return {key: data[key] for key in ("pid", "executable", "state", "started_at")}
+
+
+def status_snapshot(sample_seconds: float = 0.35) -> dict[str, Any]:
+    level, label = memory_pressure()
+    load = os.getloadavg()
+    cores = os.cpu_count()
+    active = _read_active()
+    memory_allows = label == "normal"
+    allowed = memory_allows and active is None
+    if active is not None:
+        reason = "heavy_slot_occupied"
+    else:
+        reason = "memory_pressure_normal" if memory_allows else f"memory_pressure_{label}"
+    return {
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "admission": {
+            "heavy_job_allowed": allowed,
+            "memory_allows_start": memory_allows,
+            "reason": reason,
+        },
+        "memory": {
+            "pressure_level": level,
+            "pressure": label,
+            "swap_used_bytes": swap_used_bytes(),
+            "swap_activity": swap_activity(sample_seconds),
+        },
+        "cpu": {
+            "logical_cores": cores,
+            "load_average": {"1m": load[0], "5m": load[1], "15m": load[2]},
+        },
+        "runner": {"parallel_limit": 1, "active": active},
+    }
+
+
+def _state_dir() -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(STATE_DIR, 0o700)
+
+
+def _write_active(command: list[str], state: str, run_id: str, pid: int | None = None) -> None:
+    _state_dir()
+    payload = {
+        "pid": os.getpid() if pid is None else pid,
+        "executable": Path(command[0]).name,
+        "state": state,
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "run_id": run_id,
+    }
+    fd, temporary = tempfile.mkstemp(prefix=".active.", dir=STATE_DIR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(payload, stream)
+        os.replace(temporary, ACTIVE_FILE)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _clear_active(run_id: str) -> None:
+    try:
+        current = json.loads(ACTIVE_FILE.read_text(encoding="utf-8"))
+        if current.get("run_id") == run_id:
+            ACTIVE_FILE.unlink()
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        pass
+
+
+def _limited_environment() -> dict[str, str]:
+    environment = os.environ.copy()
+    internal = (
+        "RESOURCE_COMMAND_JSON", "RESOURCE_RESULT_FILE", "RESOURCE_DEADLINE",
+        "RESOURCE_RUN_ID", "RESOURCE_ALLOW_IMMEDIATE", "RESOURCE_ACTIVE_FILE",
+        "RESOURCE_CALLER_PARALLEL_HOME", "RESOURCE_CALLER_PARALLEL_HOME_SET",
+        "RESOURCE_SEM_PGID",
+    )
+    for name in internal:
+        environment.pop(name, None)
+    if os.environ.get("RESOURCE_CALLER_PARALLEL_HOME_SET") == "1":
+        environment["PARALLEL_HOME"] = os.environ.get("RESOURCE_CALLER_PARALLEL_HOME", "")
+    else:
+        environment.pop("PARALLEL_HOME", None)
+    environment["RESOURCE_RUN_ACTIVE"] = "1"
+    for name, maximum in WORKER_LIMITS.items():
+        current = environment.get(name)
+        try:
+            value = int(current) if current is not None else maximum
+        except ValueError:
+            value = maximum
+        environment[name] = str(min(max(value, 1), maximum))
+    return environment
+
+
+def _write_result(result_file: Path, returncode: int) -> None:
+    result_file.write_text(str(returncode), encoding="ascii")
+    os.chmod(result_file, 0o600)
+
+
+def guard_execute(
+    command: list[str], deadline: float, result_file: Path, run_id: str = "direct",
+    allow_immediate: bool = False, process_group: int | None = None,
+) -> int:
+    if process_group is not None:
+        try:
+            # GNU sem gives its job another process group. Rejoin the original
+            # isolated group before writing metadata or spawning the target.
+            os.setpgid(0, process_group)
+        except OSError:
+            _write_result(result_file, 126)
+            return 126
+        if os.getpgrp() != process_group:
+            _write_result(result_file, 126)
+            return 126
+    _write_active(command, "waiting_for_memory", run_id)
+    child: subprocess.Popen[bytes] | None = None
+    stop_signal: int | None = None
+    stop_event = threading.Event()
+
+    def stop(signum: int, _frame: object) -> None:
+        nonlocal stop_signal
+        stop_signal = signum
+        stop_event.set()
+        if child is not None and child.poll() is None:
+            try:
+                child.send_signal(signum)
+            except ProcessLookupError:
+                pass
+
+    old_handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        while True:
+            _, label = memory_pressure()
+            if label == "normal":
+                if time.monotonic() > deadline and not allow_immediate:
+                    print("resource: heavy job not started: wait timeout expired", file=sys.stderr)
+                    _write_result(result_file, 75)
+                    return 75
+                break
+            if stop_signal is not None:
+                _write_result(result_file, 128 + stop_signal)
+                return 128 + stop_signal
+            if time.monotonic() >= deadline:
+                print(f"resource: heavy job not started: memory pressure is {label}", file=sys.stderr)
+                _write_result(result_file, 75)
+                return 75
+            stop_event.wait(min(5.0, max(0.05, deadline - time.monotonic())))
+
+        try:
+            # Keep the target in GNU sem's isolated process group. The outer
+            # runner can then cancel sem, this guard, and the whole target tree
+            # atomically, including the spawn/metadata gap below.
+            child = subprocess.Popen(command, env=_limited_environment())
+            _write_active(command, "running", run_id)
+        except FileNotFoundError:
+            _write_result(result_file, 127)
+            return 127
+        except (PermissionError, OSError):
+            _write_result(result_file, 126)
+            return 126
+        returncode = child.wait()
+        _write_result(result_file, returncode)
+        return returncode
+    finally:
+        for sig, handler in old_handlers.items():
+            signal.signal(sig, handler)
+        _clear_active(run_id)
+
+
+def _internal_guard() -> int:
+    result_file: Path | None = None
+    try:
+        command = json.loads(os.environ["RESOURCE_COMMAND_JSON"])
+        result_file = Path(os.environ["RESOURCE_RESULT_FILE"])
+        deadline = float(os.environ["RESOURCE_DEADLINE"])
+        run_id = os.environ["RESOURCE_RUN_ID"]
+        allow_immediate = os.environ.get("RESOURCE_ALLOW_IMMEDIATE") == "1"
+        process_group = int(os.environ["RESOURCE_SEM_PGID"])
+        if not isinstance(command, list) or not command or not all(isinstance(v, str) for v in command):
+            raise ValueError
+    except (KeyError, ValueError, TypeError, json.JSONDecodeError):
+        print("resource: invalid internal invocation", file=sys.stderr)
+        if result_file is not None:
+            try:
+                _write_result(result_file, 64)
+            except OSError:
+                pass
+        return 64
+    return guard_execute(command, deadline, result_file, run_id, allow_immediate, process_group)
+
+
+def run_heavy(command: list[str], wait_timeout: float, helper_path: Path | None = None) -> int:
+    if os.environ.get("RESOURCE_RUN_ACTIVE") == "1":
+        print("resource: nested heavy runner invocation is not allowed", file=sys.stderr)
+        return 64
+    sem = shutil.which("sem")
+    if sem is None:
+        print("resource: GNU sem is required", file=sys.stderr)
+        return 69
+    _state_dir()
+    fd, result_name = tempfile.mkstemp(prefix="result.", dir=STATE_DIR)
+    os.close(fd)
+    os.unlink(result_name)
+    result_file = Path(result_name)
+    run_id = uuid.uuid4().hex
+    parallel_home = STATE_DIR / "parallel"
+    parallel_home.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(parallel_home, 0o700)
+    environment = os.environ.copy()
+    environment.update({
+        "RESOURCE_COMMAND_JSON": json.dumps(command),
+        "RESOURCE_RESULT_FILE": str(result_file),
+        "RESOURCE_DEADLINE": str(time.monotonic() + wait_timeout),
+        "RESOURCE_RUN_ID": run_id,
+        "RESOURCE_ALLOW_IMMEDIATE": "1" if wait_timeout == 0 else "0",
+        "RESOURCE_ACTIVE_FILE": str(ACTIVE_FILE),
+        "RESOURCE_CALLER_PARALLEL_HOME_SET": "1" if "PARALLEL_HOME" in os.environ else "0",
+        "RESOURCE_CALLER_PARALLEL_HOME": os.environ.get("PARALLEL_HOME", ""),
+        "PARALLEL_HOME": str(parallel_home),
+    })
+    sem_invocation = [
+        sem, "--plain", "--fg", "--id", SEMAPHORE_ID, "-j", "1",
+        f"--semaphore-timeout=-{max(1, int(wait_timeout))}",
+        shlex.quote(str((helper_path or Path(__file__)).resolve())), "_guard-exec",
+    ]
+    invocation = [sys.executable, "-c", SEM_LAUNCHER, *sem_invocation]
+    process = subprocess.Popen(invocation, env=environment, start_new_session=True)
+    interrupted: int | None = None
+
+    def stop(signum: int, _frame: object) -> None:
+        nonlocal interrupted
+        interrupted = signum
+        try:
+            # GNU sem can keep waiting after SIGTERM. Kill this isolated process
+            # group so neither a queued semaphore nor its command is orphaned.
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    old_handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        process.wait()
+        if interrupted is not None:
+            return 128 + interrupted
+        try:
+            result = int(result_file.read_text(encoding="ascii").strip())
+            return 128 + abs(result) if result < 0 else result
+        except (OSError, ValueError):
+            return 75
+    finally:
+        for sig, handler in old_handlers.items():
+            signal.signal(sig, handler)
+        try:
+            result_file.unlink()
+        except FileNotFoundError:
+            pass
+        _clear_active(run_id)
+
+
+def parser() -> argparse.ArgumentParser:
+    top = argparse.ArgumentParser(prog="resource", description="Inspect Mac pressure and serialize heavy commands.")
+    commands = top.add_subparsers(dest="action", required=True)
+    status = commands.add_parser("status", help="print a read-only resource snapshot")
+    status.add_argument("--json", action="store_true", help="print machine-readable JSON")
+    run = commands.add_parser("run", help="run one heavy command through the shared Mac-wide slot")
+    run.add_argument("--wait-timeout", type=float, default=300.0, metavar="SECONDS")
+    run.add_argument("command", nargs=argparse.REMAINDER)
+    return top
+
+
+def main(argv: list[str] | None = None) -> int:
+    effective_argv = sys.argv[1:] if argv is None else argv
+    if effective_argv == ["_guard-exec"]:
+        return _internal_guard()
+    arguments = parser().parse_args(effective_argv)
+    if arguments.action == "status":
+        snapshot = status_snapshot()
+        if arguments.json:
+            print(json.dumps(snapshot, sort_keys=True))
+        else:
+            print(f"memory={snapshot['memory']['pressure']} heavy_job_allowed={str(snapshot['admission']['heavy_job_allowed']).lower()}")
+            print(f"load_1m={snapshot['cpu']['load_average']['1m']:.2f} active={snapshot['runner']['active'] or 'none'}")
+        return 0
+    if not math.isfinite(arguments.wait_timeout) or arguments.wait_timeout < 0:
+        parser().error("--wait-timeout must be a finite non-negative number")
+    command = arguments.command
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        parser().error("resource run requires a command after --")
+    return run_heavy(command, arguments.wait_timeout)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
