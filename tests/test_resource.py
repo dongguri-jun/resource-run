@@ -2,6 +2,7 @@ import importlib.util
 from importlib.machinery import SourceFileLoader
 from contextlib import redirect_stderr
 import io
+from datetime import date, timedelta
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,11 @@ SPEC = importlib.util.spec_from_loader("managed_resource_cli", SourceFileLoader(
 RESOURCE = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(RESOURCE)
+
+
+def read_history(root):
+    return [json.loads(line) for path in sorted(root.glob("history.v1.*.jsonl"))
+            for line in path.read_text().splitlines()]
 
 
 class ResourceUnitTests(unittest.TestCase):
@@ -167,19 +173,44 @@ class ResourceUnitTests(unittest.TestCase):
             self.assertEqual(record["reason"], "memory_timeout")
             self.assertEqual(record["blocked_pressure"], "warning")
 
-    def test_history_rotation_and_failure_do_not_change_command_result(self):
+    def test_history_removes_expired_records_and_preserves_recent_legacy_records(self):
         with tempfile.TemporaryDirectory() as directory, \
              mock.patch.object(RESOURCE, "STATE_DIR", Path(directory)):
             root = Path(directory)
+            today = date(2026, 12, 11)
+            def event(age, name):
+                day = today - timedelta(days=age)
+                return {"timestamp": f"{day}T00:00:00.000Z", "run_id": name}
+
+            legacy = root / "history.v1.jsonl"
+            legacy.write_text("\n".join(map(json.dumps, [event(30, "legacy-expired"), event(29, "legacy-retained")])) + "\n")
+            expired_day = today - timedelta(days=30)
+            expired_segment = root / f"history.v1.{expired_day}.000000.jsonl"
+            expired_segment.write_text(json.dumps(event(30, "segment-expired")) + "\n")
+            RESOURCE._append_history(event(0, "today"))
+            self.assertEqual([row["run_id"] for row in read_history(root)], ["legacy-retained", "today"])
+            self.assertFalse(legacy.exists())
+            self.assertFalse(expired_segment.exists())
+
+    def test_history_enforces_total_cap_and_rotates_segments(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(RESOURCE, "STATE_DIR", Path(directory)), \
+             mock.patch.object(RESOURCE, "HISTORY_SEGMENT_BYTES", 80), \
+             mock.patch.object(RESOURCE, "HISTORY_MAX_BYTES", 130):
+            root = Path(directory)
+            for index, day in enumerate(("2026-12-10", "2026-12-11", "2026-12-11")):
+                RESOURCE._append_history({"timestamp": f"{day}T00:00:00.000Z", "run_id": str(index)})
+            segments = sorted(root.glob("history.v1.*.jsonl"))
+            self.assertEqual([path.name.rsplit(".", 2)[1] for path in segments], ["000000", "000001"])
+            self.assertLessEqual(sum(path.stat().st_size for path in segments), 130)
+            self.assertEqual([row["run_id"] for row in read_history(root)], ["1", "2"])
+            self.assertTrue(all(path.stat().st_mode & 0o777 == 0o600 for path in segments))
+
+    def test_history_write_failure_does_not_change_command_result(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch.object(RESOURCE, "STATE_DIR", Path(directory)):
             submitted = time.monotonic()
             result = {"code": 7, "reason": "command_exit", "started": submitted, "decided": submitted}
-            self.assertEqual(RESOURCE._finish_run("first", submitted, 300, result), 7)
-            previous = (root / "history.v1.jsonl").read_bytes()
-            with mock.patch.object(RESOURCE, "LOG_MAX_BYTES", len(previous) + 5):
-                self.assertEqual(RESOURCE._finish_run("second", submitted, 300, result), 7)
-            self.assertEqual((root / "history.v1.previous.jsonl").read_bytes(), previous)
-            self.assertEqual(json.loads((root / "history.v1.jsonl").read_text())["run_id"], "second")
-            self.assertEqual((root / "history.v1.jsonl").stat().st_mode & 0o777, 0o600)
             with mock.patch.object(RESOURCE, "_append_history", side_effect=OSError), redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(RESOURCE._finish_run("third", submitted, 300, result), 7)
             self.assertIn("could not write local run history", err.getvalue())
@@ -344,8 +375,8 @@ class ResourceSemIntegrationTests(unittest.TestCase):
             self.assertEqual([process.wait() for process in processes], [0, 0])
             lines = log.read_text().splitlines()
             self.assertIn(lines, (["start a", "end a", "start b", "end b"], ["start b", "end b", "start a", "end a"]))
-            history = (root / "state" / "history.v1.jsonl").read_text()
-            records = [json.loads(line) for line in history.splitlines()]
+            records = read_history(root / "state")
+            history = json.dumps(records)
             self.assertEqual(len({record["run_id"] for record in records}), 2)
             self.assertTrue(all(record["command_started"] and record["reason"] == "command_exit" for record in records))
             self.assertNotIn(str(worker), history)
@@ -381,7 +412,7 @@ class ResourceSemIntegrationTests(unittest.TestCase):
             self.assertIn("memory pressure is warning", err.getvalue())
             self.assertFalse(marker.exists())
             self.assertEqual(RESOURCE.run_heavy(["/bin/sh", "-c", "exit 75"], 3, self._normal_helper(root)), 75)
-            records = [json.loads(line) for line in (root / "history.v1.jsonl").read_text().splitlines()]
+            records = read_history(root)
             self.assertEqual([r["reason"] for r in records], ["slot_timeout", "memory_timeout", "command_exit"])
             self.assertEqual([r["command_started"] for r in records], [False, False, True])
             self.assertIsNone(records[0]["memory_wait_ms"])
@@ -438,7 +469,7 @@ class ResourceSemIntegrationTests(unittest.TestCase):
                 timeout=2, env={**os.environ, "PARALLEL_HOME": str(root / "parallel")},
             )
             self.assertEqual(recovered.returncode, 0)
-            record = json.loads((root / "history.v1.jsonl").read_text())
+            record, = read_history(root)
             self.assertEqual(record["reason"], "cancelled")
             self.assertTrue(record["command_started"])
 

@@ -4,8 +4,9 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -25,7 +26,10 @@ import uuid
 
 STATE_DIR = Path.home() / "Library" / "Caches" / "resource-runner"
 ACTIVE_FILE = STATE_DIR / "active.json"
-LOG_MAX_BYTES = 1024 * 1024
+HISTORY_DAYS = 30
+HISTORY_MAX_BYTES = 1_000_000_000
+HISTORY_SEGMENT_BYTES = 16 * 1024 * 1024
+HISTORY_NAME = re.compile(r"history\.v1\.(\d{4}-\d{2}-\d{2})\.(\d{6}|legacy-[0-9a-f]{64})\.jsonl")
 SEMAPHORE_ID = f"codex-resource-heavy-{os.getuid()}"
 WORKER_LIMITS = {
     "OMP_NUM_THREADS": 2,
@@ -231,14 +235,64 @@ def _elapsed_ms(started: float, ended: float) -> int:
     return max(0, round((ended - started) * 1000))
 
 
+def _migrate_history(cutoff: str) -> None:
+    for name in ("history.v1.previous.jsonl", "history.v1.jsonl"):
+        path = STATE_DIR / name
+        if not path.exists():
+            continue
+        data = path.read_bytes()
+        content_id = hashlib.sha256(data).hexdigest()
+        days: dict[str, list[bytes]] = {}
+        for line in data.splitlines():
+            try:
+                stamp = json.loads(line)["timestamp"]
+                day = datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(timezone.utc).date().isoformat()
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if day >= cutoff:
+                days.setdefault(day, []).append(line)
+        for day, lines in days.items():
+            target = STATE_DIR / f"history.v1.{day}.legacy-{content_id}.jsonl"
+            temporary = target.with_suffix(".pending")
+            fd = os.open(temporary, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(b"\n".join(lines) + b"\n")
+            temporary.replace(target)
+        path.unlink()
+
+
 def _append_history(event: dict[str, Any]) -> None:
-    path = STATE_DIR / "history.v1.jsonl"
+    today = date.fromisoformat(event["timestamp"][:10])
+    day = today.isoformat()
+    cutoff = (today - timedelta(days=HISTORY_DAYS - 1)).isoformat()
     lock_path = STATE_DIR / "history.v1.lock"
     data = (json.dumps(event, separators=(",", ":")) + "\n").encode("ascii")
     with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_WRONLY, 0o600), "wb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if path.exists() and path.stat().st_size + len(data) > LOG_MAX_BYTES:
-            path.replace(STATE_DIR / "history.v1.previous.jsonl")
+        _migrate_history(cutoff)
+        segments: list[tuple[str, bool, Path, int]] = []
+        sequence = 0
+        for path in sorted(STATE_DIR.glob("history.v1.*.jsonl")):
+            match = HISTORY_NAME.fullmatch(path.name)
+            if match is None:
+                continue
+            segment_day, suffix = match.groups()
+            if segment_day < cutoff:
+                path.unlink()
+                continue
+            size = path.stat().st_size
+            segments.append((segment_day, suffix.isdecimal(), path, size))
+            if segment_day == day and suffix.isdecimal():
+                sequence = int(suffix)
+                if size + len(data) > HISTORY_SEGMENT_BYTES:
+                    sequence += 1
+        total = sum(size for _, _, _, size in segments)
+        for _, _, oldest, size in sorted(segments):
+            if total + len(data) <= HISTORY_MAX_BYTES:
+                break
+            oldest.unlink()
+            total -= size
+        path = STATE_DIR / f"history.v1.{day}.{sequence:06d}.jsonl"
         with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600), "ab") as log:
             log.write(data)
 
