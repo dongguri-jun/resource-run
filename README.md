@@ -51,3 +51,7 @@ python3 -m unittest discover -s tests -v
 ```sh
 basedpyright --warnings bin/resource
 ```
+
+## 라이선스
+
+[MIT License](LICENSE)
