@@ -4,10 +4,15 @@
 
 ## 1. 배포 및 런타임 원칙
 
+- **기본 구현은 Rust**. macOS용 원본은 [src/main.rs](src/main.rs)와 같은 디렉터리의 모듈이다. Cargo.lock을 유지하고 기본 배포물은 `cargo build --locked --release -j 2`로 생성한 단일 실행 파일 `target/release/resource`이다. 설치 권한과 자원 정책을 지킨다.
+- [bin/resource](bin/resource)는 비교 및 롤백을 위한 Python 기준본이다. 아래 Python 배포 규칙과 4계층 설명은 이 기준본에 적용한다.
+
 - **단일 실행 파일 유지**: [bin/resource](bin/resource)는 `install -m 755 bin/resource "$HOME/.local/bin/resource"`로 즉시 배포되는 단일 실행 파일이어야 하며 실행 비트(`0755`)를 유지해야 합니다.
 - **Python 3.10+ 표준 라이브러리 전용**: 외부 패키지(PyPI) 런타임 의존성을 추가하지 않습니다. `enum.StrEnum`, `typing.Self`, `typing.NotRequired` 등 Python 3.11+ 전용 문법·API를 사용하지 마세요.
 
 ## 2. 내부 4계층 경계 및 의존성 방향
+
+Rust는 도메인 규칙(`domain.rs`), 환경과의 경계(`AdmissionPort`), 실행 흐름(`runner.rs`), 시스템 연동 및 표현(`clock`, `metrics`, `state`, `history`, `events`, `slot`, `legacy`, `main`)을 분리한다. 보호 영역은 두 구현 모두에 적용한다. 아래 Python 이름은 해당 계약의 기준이다.
 
 `bin/resource` 내부는 주석 배너로 구분된 4계층 구조를 따릅니다. 의존성은 항상 바깥에서 안쪽(Domain & Ports)으로만 향해야 합니다.
 
@@ -44,7 +49,7 @@
 
 ## 4. 필수 검증 게이트
 
-변경 후 아래 두 검증을 모두 통과해야 작업을 완료할 수 있습니다.
+Rust 변경 후 `cargo fmt --check`, `cargo clippy --locked --all-targets -j 2 -- -D warnings`, `cargo test --locked -j 2 -- --test-threads=2`, `cargo build --locked --release -j 2`를 확인한다. 무거운 검사는 각각 전역 자원 정책을 적용한다. 릴리스 빌드 뒤 아래 두 검증을 모두 실행한다. Rust 교차 검증이 건너뛰어졌다면 사유를 확인하고 통과로 간주하지 않는다.
 
 1. **정적 타입 검사 (빌드 타임 계약 검증)**
    ```sh

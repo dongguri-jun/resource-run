@@ -1669,5 +1669,278 @@ class ResourceSemIntegrationTests(unittest.TestCase):
             self.assert_process_not_running(helper_pid)
 
 
+class RustPythonCompatibilityTests(unittest.TestCase):
+    """Black-box compatibility checks for a separately built Rust replacement."""
+
+    def setUp(self) -> None:
+        self.rust = ROOT / "target" / "release" / "resource"
+        if not (self.rust.is_file() and os.access(self.rust, os.X_OK)):
+            self.skipTest("Rust binary target/release/resource is not built")
+        if shutil.which("sem") is None:
+            self.skipTest("GNU sem not installed")
+
+    def _env(self, home: Path) -> dict[str, str]:
+        # Do not mutate the suite's own admission marker: only children run
+        # against this private HOME without it.
+        environment = {
+            key: value for key, value in os.environ.items()
+            if key not in ("RESOURCE_RUN_ACTIVE", "PARALLEL_HOME")
+        }
+        environment["HOME"] = str(home)
+        return environment
+
+    def _state(self, home: Path) -> Path:
+        return home / "Library" / "Caches" / "resource-runner"
+
+    def _command(self, implementation: str) -> list[str]:
+        return [str(self.rust)] if implementation == "rust" else [sys.executable, str(SCRIPT)]
+
+    def _status(self, implementation: str, environment: dict[str, str]) -> dict[str, object]:
+        result = subprocess.run(
+            [*self._command(implementation), "status", "--fast", "--json"],
+            env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        parsed = json.loads(result.stdout)
+        self.assertIsInstance(parsed, dict)
+        return parsed
+
+    def _require_normal_pressure(self, environment: dict[str, str]) -> None:
+        status = self._status("rust", environment)
+        memory = status.get("memory")
+        if not isinstance(memory, dict) or memory.get("pressure") != "normal":
+            self.skipTest("live memory pressure is not normal; run admission cannot be deterministic")
+
+    def _run(
+        self, implementation: str, environment: dict[str, str], *command: str, timeout: float = 8,
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [*self._command(implementation), "run", "--wait-timeout", "4", "--", *command],
+            env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+        )
+
+    def test_status_and_history_are_read_only_and_keep_cli_shape(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "home"
+            home.mkdir()
+            environment = self._env(home)
+            for implementation in ("python", "rust"):
+                state = self._state(home)
+                self.assertFalse(state.exists())
+                status = self._status(implementation, environment)
+                self.assertEqual(set(status), {"timestamp", "admission", "memory", "cpu", "runner"})
+                history = subprocess.run(
+                    [*self._command(implementation), "history", "--json"], env=environment,
+                    text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
+                )
+                self.assertEqual(history.returncode, 0, history.stderr)
+                summary = json.loads(history.stdout)
+                self.assertEqual(summary["total_runs"], 0)
+                self.assertFalse(state.exists(), f"{implementation} query created state")
+
+    def test_rust_python_and_rust_rust_share_slot_and_active_state(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            home.mkdir()
+            environment = self._env(home)
+            self._require_normal_pressure(environment)
+            log = root / "events"
+            worker = root / "worker.sh"
+            worker.write_text(
+                "#!/bin/sh\nprintf 'start %s\\n' \"$1\" >> \"$2\"\nsleep 0.35\nprintf 'end %s\\n' \"$1\" >> \"$2\"\n",
+                encoding="utf-8",
+            )
+            worker.chmod(0o700)
+
+            active = self._state(home) / "active.json"
+            for owner, waiter in (("rust", "python"), ("python", "rust")):
+                first = subprocess.Popen(
+                    [*self._command(owner), "run", "--wait-timeout", "4", "--", str(worker), owner, str(log)],
+                    env=environment,
+                )
+                deadline = time.monotonic() + 3
+                while not log.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(active.exists())
+                self.assertEqual(active.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(json.loads(active.read_text())["state"], "running")
+                self.assertFalse(self._status(waiter, environment)["admission"]["heavy_job_allowed"])
+                second = self._run(waiter, environment, str(worker), waiter, str(log))
+                self.assertEqual(first.wait(timeout=6), 0)
+                self.assertEqual(second.returncode, 0, second.stderr)
+                self.assertEqual(log.read_text().splitlines(),
+                    [f"start {owner}", f"end {owner}", f"start {waiter}", f"end {waiter}"])
+                log.unlink()
+
+            processes = [
+                subprocess.Popen(
+                    [*self._command("rust"), "run", "--wait-timeout", "4", "--", str(worker), name, str(log)],
+                    env=environment,
+                ) for name in ("one", "two")
+            ]
+            self.assertEqual([process.wait(timeout=6) for process in processes], [0, 0])
+            lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertIn(lines, (["start one", "end one", "start two", "end two"], ["start two", "end two", "start one", "end one"]))
+            self.assertFalse(active.exists())
+
+    def test_rust_command_io_worker_limits_and_nested_call(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            env = self._env(home)
+            self._require_normal_pressure(env)
+            env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="8", PARALLEL_HOME="caller-value")
+            check = (
+                "import os,sys; "
+                "assert sys.argv[1:] == ['a b', '한글', '--fast', '$x']; "
+                "assert os.environ['RESOURCE_RUN_ACTIVE']=='1'; "
+                "assert os.environ['PARALLEL_HOME']=='caller-value'; "
+                "assert os.environ['OMP_NUM_THREADS']=='1'; "
+                "assert os.environ['OPENBLAS_NUM_THREADS']=='2'; "
+                "assert 'RESOURCE_RESULT_FILE' not in os.environ; "
+                "sys.stdout.write(sys.stdin.read()); sys.stderr.write('child-stderr')"
+            )
+            result = subprocess.run(
+                [str(self.rust), "run", "--", sys.executable, "-c", check, "a b", "한글", "--fast", "$x"],
+                input="child-stdin", text=True, capture_output=True, env=env, timeout=8,
+            )
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "child-stdin", "child-stderr"))
+            nested = self._run("rust", env, str(self.rust), "run", "--", "/usr/bin/true")
+            self.assertEqual(nested.returncode, 64)
+            self.assertIn("nested", nested.stderr)
+            for value in ("nan", "inf", "-0.1"):
+                rejected = subprocess.run(
+                    [str(self.rust), "run", "--wait-timeout", value, "--", "/usr/bin/true"],
+                    env=env, capture_output=True, timeout=5,
+                )
+                self.assertEqual(rejected.returncode, 2)
+            records = read_history(self._state(home))
+            self.assertEqual(len(records), 2)
+            self.assertEqual([r["exit_code"] for r in records], [0, 64])
+            self.assertTrue(all(r["command_started"] for r in records))
+
+    def test_rust_cancel_waiter_preserves_owner(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            env = self._env(home)
+            self._require_normal_pressure(env)
+            mark = home / "started"
+            cmd = [str(self.rust), "run", "--wait-timeout", "3", "--"]
+            owner = subprocess.Popen([*cmd, "/bin/sh", "-c", 'touch "$1"; sleep 1', "sh", str(mark)], env=env)
+            deadline = time.monotonic() + 3
+            while not mark.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(mark.exists())
+            waiter = subprocess.Popen([*cmd, "/usr/bin/false"], env=env)
+            time.sleep(0.1)
+            waiter.send_signal(signal.SIGHUP)
+            self.assertEqual(waiter.wait(timeout=2), 129)
+            self.assertTrue((self._state(home) / "active.json").exists())
+            self.assertEqual(owner.wait(timeout=3), 0)
+            self.assertEqual(self._run("rust", env, "/usr/bin/true").returncode, 0)
+            records = read_history(self._state(home))
+            self.assertEqual(records[0]["reason"], "cancelled")
+            self.assertFalse(records[0]["command_started"])
+
+    def test_exit_codes_privacy_and_guard_protocol_compatibility(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            home.mkdir()
+            environment = self._env(home)
+            self._require_normal_pressure(environment)
+            secret = "cross-runtime-private-argument"
+            holder_marker = root / "holder-started"
+            holder = subprocess.Popen(
+                [str(self.rust), "run", "--wait-timeout", "4", "--", "/bin/sh", "-c",
+                 f"touch {shlex.quote(str(holder_marker))}; sleep 3"],
+                env=environment,
+            )
+            deadline = time.monotonic() + 3
+            while not holder_marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(holder_marker.exists())
+            slot_timeout = subprocess.run(
+                [str(self.rust), "run", "--wait-timeout", "0", "--", "/usr/bin/true"],
+                env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
+            )
+            self.assertEqual(slot_timeout.returncode, 75, slot_timeout.stderr)
+            self.assertEqual(holder.wait(timeout=5), 0)
+            for code in (75, 126, 127):
+                if code == 75:
+                    command = ["/bin/sh", "-c", "exit 75", secret]
+                elif code == 126:
+                    blocked = root / "not-executable"
+                    blocked.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                    blocked.chmod(0o600)
+                    command = [str(blocked)]
+                else:
+                    command = [str(root / "missing-command")]
+                result = self._run("rust", environment, *command)
+                self.assertEqual(result.returncode, code, result.stderr)
+
+            history_paths = sorted(self._state(home).glob("history.v1.*.jsonl"))
+            raw_history = "\n".join(path.read_text(encoding="utf-8") for path in history_paths)
+            self.assertNotIn(secret, raw_history)
+            records = [json.loads(line) for line in raw_history.splitlines()]
+            timeout_reasons = [record["reason"] for record in records if record["exit_code"] == 75]
+            self.assertIn("slot_timeout", timeout_reasons)
+            self.assertIn("command_exit", timeout_reasons)
+            before = {path: path.read_bytes() for path in history_paths}
+            history = subprocess.run(
+                [str(self.rust), "history", "--json"], env=environment, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
+            )
+            self.assertEqual(history.returncode, 0, history.stderr)
+            self.assertEqual(before, {path: path.read_bytes() for path in history_paths})
+
+            # Python's existing semaphore wrapper may invoke a newly installed
+            # Rust guard. Exercise both legacy integer and v1 JSON results.
+            guard_env = dict(environment)
+            guard_env.update({
+                "RESOURCE_COMMAND_JSON": json.dumps(["/bin/sh", "-c", "exit 75"]),
+                "RESOURCE_RESULT_FILE": str(root / "guard-result"),
+                "RESOURCE_DEADLINE": str(time.monotonic() + 3),
+                "RESOURCE_RUN_ID": "0" * 32,
+                "RESOURCE_ALLOW_IMMEDIATE": "1",
+                "RESOURCE_ACTIVE_FILE": str(self._state(home) / "active.json"),
+                "RESOURCE_SEM_PGID": str(os.getpgrp()),
+            })
+            legacy = subprocess.run([str(self.rust), "_guard-exec"], env=guard_env, timeout=5)
+            self.assertEqual(legacy.returncode, 75)
+            guard_env["RESOURCE_RESULT_VERSION"] = "1"
+            structured = subprocess.run([str(self.rust), "_guard-exec"], env=guard_env, timeout=5)
+            self.assertEqual(structured.returncode, 75)
+            result_payload = json.loads((root / "guard-result").read_text(encoding="utf-8"))
+            self.assertEqual(result_payload["code"], 75)
+            self.assertEqual(result_payload["reason"], "command_exit")
+
+    def test_all_cancellation_signals_kill_group_and_allow_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            home.mkdir()
+            environment = self._env(home)
+            self._require_normal_pressure(environment)
+            for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+                with self.subTest(signal=signum):
+                    pids = root / f"pids-{signum}"
+                    command = ["/bin/sh", "-c", f"sleep 30 & echo $$ $! > {shlex.quote(str(pids))}; wait"]
+                    process = subprocess.Popen(
+                        [str(self.rust), "run", "--wait-timeout", "4", "--", *command], env=environment,
+                        start_new_session=True,
+                    )
+                    deadline = time.monotonic() + 3
+                    while not pids.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(pids.exists(), "child did not start")
+                    os.killpg(process.pid, signum)
+                    self.assertEqual(process.wait(timeout=5), 128 + signum)
+                    for pid in map(int, pids.read_text(encoding="utf-8").split()):
+                        probe = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "state="], text=True, stdout=subprocess.PIPE)
+                        self.assertTrue(probe.returncode != 0 or not probe.stdout.strip() or probe.stdout.strip().startswith("Z"))
+                    self.assertEqual(self._run("rust", environment, "/usr/bin/true").returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
