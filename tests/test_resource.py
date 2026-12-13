@@ -115,6 +115,7 @@ class FakeStateStore:
         self.fail_history = fail_history
         self.fail_running_write = fail_running_write
         self._counter = 0
+        self.sweeps = 0
 
     @property
     def active_file_path(self) -> Path:
@@ -176,6 +177,14 @@ class FakeStateStore:
         self.history.append(event)
 
 
+    def read_history_events(self, cutoff_day):
+        return tuple(event for event in self.history if event.timestamp[:10] >= cutoff_day), 0
+
+    def sweep_stale_temp_files(self, now_epoch=None):
+        self.sweeps += 1
+        return 0
+
+
 class FakeRunningProcess:
     def __init__(self, returncode: int = 0) -> None:
         self.returncode = returncode
@@ -232,12 +241,14 @@ class FakeSlotRunner:
         self.outcome = outcome or RESOURCE.SlotExecutionOutcome(returncode=0)
         self.on_run = on_run
         self.invocations: list[object] = []
+        self.wait_timeouts: list[float] = []
 
     def is_available(self) -> bool:
         return self.available
 
     def run_in_slot(self, invocation, wait_timeout: float, caller_env):
         self.invocations.append(invocation)
+        self.wait_timeouts.append(wait_timeout)
         if self.on_run is not None:
             self.on_run(invocation)
         return self.outcome
@@ -398,6 +409,67 @@ class DomainUnitTests(unittest.TestCase):
         self.assertIsNone(legacy.command_started)
         self.assertIsNone(legacy.wait_ms)
         self.assertEqual(legacy.exit_code, 7)
+
+    def test_history_wait_intervals(self):
+        stamp = FakeClock().utc_now()
+        cases = (
+            (None, RESOURCE.GuardProgress(reason="memory_timeout", pressure="warning"), None, 5000),
+            (12.0, RESOURCE.GuardProgress(reason="slot_timeout"), 3000, 2000),
+            (12.0, RESOURCE.GuardProgress(reason="command_exit", acquired=13.0, decided=14.0), 1000, 3000),
+        )
+        for requested, progress, slot_ms, memory_ms in cases:
+            with self.subTest(reason=progress.reason):
+                event = RESOURCE.build_history_event(
+                    "run", 10.0, 5.0, progress, 15.0, stamp, slot_requested=requested,
+                )
+                self.assertEqual(event.slot_wait_ms, slot_ms)
+                self.assertEqual(event.memory_wait_ms, memory_ms)
+
+    def test_select_stale_temp_paths_respects_age_and_exclusion(self):
+        old, excluded, recent = map(Path, ("old", "excluded", "recent"))
+        self.assertEqual(
+            RESOURCE.select_stale_temp_paths(
+                [(old, 1.0), (excluded, 0.0), (recent, 2.0)], 3601.0, 3600.0,
+                exclude=frozenset({excluded}),
+            ),
+            (old,),
+        )
+
+    def test_parse_and_summarize_history(self):
+        progress = RESOURCE.GuardProgress(
+            reason="memory_timeout", code=75, pressure="warning", blocked_pressure="warning",
+        )
+        stamp = FakeClock().utc_now()
+        blocked = RESOURCE.build_history_event("blocked", 10.0, 5.0, progress, 15.0, stamp)
+        started = RESOURCE.build_history_event(
+            "started", 10.0, 5.0, RESOURCE.GuardProgress(
+                reason="command_exit", code=0, started=11.0, decided=11.0, finished=13.0,
+            ), 13.0, stamp,
+        )
+        data = blocked.to_dict()
+        self.assertEqual(RESOURCE.parse_history_event_line(json.dumps(data)), blocked)
+        for invalid in (
+            {"reason": []}, {"exit_code": True}, {"command_started": 1}, {"memory_wait_ms": 2.0},
+            {"timestamp": "invalid"}, {"timeout_seconds": float("inf")}, {"pressure": "invalid"},
+            {"extra": "unexpected"},
+        ):
+            self.assertIsNone(RESOURCE.parse_history_event_line(json.dumps(data | invalid)))
+        self.assertIsNone(RESOURCE.parse_history_event_line("{"))
+        old = RESOURCE.build_history_event("old", 10.0, 5.0, progress, 15.0, stamp - timedelta(days=7))
+        summary = RESOURCE.summarize_history_events(
+            [old, blocked, started], days=7, today=stamp.date(), corrupt_lines=1,
+        )
+        self.assertEqual(summary.cutoff_day, "2026-12-05")
+        self.assertEqual((summary.total_runs, summary.started_runs, summary.blocked_runs), (2, 1, 1))
+        self.assertEqual(summary.exit_codes, {"0": 1, "75": 1})
+        self.assertEqual(summary.pressures, {"warning": 1})
+        self.assertEqual(summary.blocked_pressures, {"warning": 1})
+        self.assertEqual(summary.wait_ms.to_dict(), {
+            "count": 2, "min_ms": 1000, "p50_ms": 5000, "p90_ms": 1000, "max_ms": 5000,
+        })
+        self.assertEqual(summary.run_ms.count, 1)
+        self.assertEqual(summary.latest_timestamp, blocked.timestamp)
+        self.assertIn("Corrupt lines: 1", RESOURCE.format_history_text(summary))
 
     def test_plan_history_retention_expires_rotates_and_evicts_legacy_first(self):
         today = date(2026, 12, 11)
@@ -672,6 +744,7 @@ class UseCaseUnitTests(unittest.TestCase):
         nested = RESOURCE.run_heavy_command(
             ["/usr/bin/true"],
             1.0,
+            FakeMetrics(),
             store,
             FakeSlotRunner(),
             clock,
@@ -684,6 +757,7 @@ class UseCaseUnitTests(unittest.TestCase):
         missing_sem = RESOURCE.run_heavy_command(
             ["/usr/bin/true"],
             1.0,
+            FakeMetrics(),
             store,
             FakeSlotRunner(available=False),
             clock,
@@ -700,6 +774,7 @@ class UseCaseUnitTests(unittest.TestCase):
         slot_timeout = RESOURCE.run_heavy_command(
             ["/usr/bin/true"],
             5.0,
+            FakeMetrics(),
             store,
             FakeSlotRunner(outcome=RESOURCE.SlotExecutionOutcome(returncode=1)),
             clock,
@@ -713,6 +788,7 @@ class UseCaseUnitTests(unittest.TestCase):
         runner_err = RESOURCE.run_heavy_command(
             ["/usr/bin/true"],
             5.0,
+            FakeMetrics(),
             store,
             FakeSlotRunner(outcome=RESOURCE.SlotExecutionOutcome(spawn_failed=True)),
             clock,
@@ -729,6 +805,7 @@ class UseCaseUnitTests(unittest.TestCase):
         legacy_out = RESOURCE.run_heavy_command(
             ["/usr/bin/true"],
             5.0,
+            FakeMetrics(),
             store,
             FakeSlotRunner(outcome=RESOURCE.SlotExecutionOutcome(returncode=9), on_run=write_legacy),
             clock,
@@ -742,6 +819,7 @@ class UseCaseUnitTests(unittest.TestCase):
         pre_cancel = RESOURCE.run_heavy_command(
             ["/usr/bin/true"],
             5.0,
+            FakeMetrics(),
             store,
             FakeSlotRunner(outcome=RESOURCE.SlotExecutionOutcome(interrupted_signal=signal.SIGTERM)),
             clock,
@@ -758,6 +836,7 @@ class UseCaseUnitTests(unittest.TestCase):
         post_cancel = RESOURCE.run_heavy_command(
             ["/usr/bin/true"],
             5.0,
+            FakeMetrics(),
             store,
             FakeSlotRunner(
                 outcome=RESOURCE.SlotExecutionOutcome(interrupted_signal=signal.SIGINT),
@@ -784,6 +863,128 @@ class UseCaseUnitTests(unittest.TestCase):
         self.assertTrue(failed_hist.history_write_failed)
         self.assertIn("could not write local run history", RESOURCE.format_run_diagnostics(failed_hist)[0])
 
+    def test_history_use_case_and_cli_json(self):
+        store = FakeStateStore()
+        clock = FakeClock()
+        store.append_history(RESOURCE.build_history_event(
+            "run", 10.0, 1.0, RESOURCE.GuardProgress(reason="slot_timeout", code=75),
+            11.0, clock.utc_now(),
+        ))
+        summary = RESOURCE.get_history_summary(store, clock, days=7)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(RESOURCE.main(["history", "--days", "7", "--json"], store=store, clock=clock), 0)
+        self.assertEqual(json.loads(output.getvalue()), summary.to_dict())
+        self.assertEqual(summary.total_runs, 1)
+        self.assertEqual(store.sweeps, 0)
+        with self.assertRaises(SystemExit) as raised, redirect_stderr(io.StringIO()):
+            RESOURCE.main(["history", "--days", "0"], store=store)
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_pre_slot_memory_timeout_never_requests_slot(self):
+        store = FakeStateStore()
+        runner = FakeSlotRunner()
+        metrics = FakeMetrics([RESOURCE.PressureReading(2, "warning")])
+        outcome = RESOURCE.run_heavy_command(
+            ["/usr/bin/true"], 2.0, metrics, store, runner, FakeClock(), {},
+            install_signal_handlers=False,
+        )
+        self.assertEqual(outcome.exit_code, 75)
+        self.assertEqual(outcome.event.reason, "memory_timeout")
+        self.assertEqual(outcome.event.memory_wait_ms, 2000)
+        self.assertIsNone(outcome.event.slot_wait_ms)
+        self.assertEqual(runner.invocations, [])
+        self.assertEqual(store._counter, 0)
+        self.assertEqual(store.sweeps, 1)
+
+    def test_pre_slot_recovery_preserves_pressure_and_remaining_budget(self):
+        store = FakeStateStore()
+        clock = FakeClock()
+        metrics = FakeMetrics([RESOURCE.PressureReading(2, "warning"), RESOURCE.PressureReading(1, "normal")])
+
+        def complete(invocation):
+            store.write_guard_result(invocation.result_file, RESOURCE.GuardProgress(
+                acquired=106.0, decided=107.0, started=107.0, finished=108.0,
+                pressure="normal", code=0, reason="command_exit",
+            ))
+
+        runner = FakeSlotRunner(on_run=complete)
+        outcome = RESOURCE.run_heavy_command(
+            ["/usr/bin/true"], 10.0, metrics, store, runner, clock, {}, install_signal_handlers=False,
+        )
+        self.assertEqual(runner.wait_timeouts, [5.0])
+        self.assertEqual(runner.invocations[0].deadline, 110.0)
+        self.assertEqual(outcome.event.blocked_pressure, "warning")
+        self.assertEqual(outcome.event.memory_wait_ms, 6000)
+        self.assertEqual(outcome.event.slot_wait_ms, 1000)
+        self.assertEqual(store.sweeps, 1)
+        self.assertEqual(store.results, {})
+
+    def test_pre_slot_sighup_cancels_and_restores_handler(self):
+        store = FakeStateStore()
+        runner = FakeSlotRunner()
+        old_handler = signal.getsignal(signal.SIGHUP)
+
+        class InterruptingMetrics(FakeMetrics):
+            def memory_pressure(self):
+                signal.raise_signal(signal.SIGHUP)
+                return RESOURCE.PressureReading(2, "warning")
+
+        outcome = RESOURCE.run_heavy_command(
+            ["/usr/bin/true"], 10.0, InterruptingMetrics(), store, runner, FakeClock(), {},
+        )
+        self.assertEqual(outcome.exit_code, 128 + signal.SIGHUP)
+        self.assertEqual(outcome.event.reason, "cancelled")
+        self.assertFalse(outcome.event.command_started)
+        self.assertIsNone(outcome.event.slot_wait_ms)
+        self.assertEqual(runner.invocations, [])
+        self.assertEqual(store.sweeps, 1)
+        self.assertEqual(signal.getsignal(signal.SIGHUP), old_handler)
+
+    def test_zero_wait_timeout_with_warning_pressure_fails_immediately(self):
+        store = FakeStateStore()
+        runner = FakeSlotRunner()
+        clock = FakeClock()
+        metrics = FakeMetrics([RESOURCE.PressureReading(2, "warning")])
+        outcome = RESOURCE.run_heavy_command(
+            ["/usr/bin/true"], 0.0, metrics, store, runner, clock, {}, install_signal_handlers=False,
+        )
+        self.assertEqual(outcome.exit_code, 75)
+        self.assertEqual(outcome.event.reason, "memory_timeout")
+        self.assertEqual(outcome.event.blocked_pressure, "warning")
+        self.assertEqual(clock.sleeps, [])
+        self.assertEqual(runner.invocations, [])
+        self.assertEqual(store._counter, 0)
+        self.assertEqual(store.sweeps, 1)
+
+    def test_signal_after_pre_slot_break_cancels_before_slot_request(self):
+        store = FakeStateStore()
+        runner = FakeSlotRunner()
+        old_handler = signal.getsignal(signal.SIGHUP)
+        real_signal = signal.signal
+        calls = 0
+
+        def signal_then_restore(signum, handler):
+            nonlocal calls
+            calls += 1
+            if calls == len(RESOURCE.CANCEL_SIGNALS) + 1:
+                # The loop has already broken out; our stop handler is still installed.
+                signal.raise_signal(signal.SIGHUP)
+            return real_signal(signum, handler)
+
+        with mock.patch.object(RESOURCE.signal, "signal", signal_then_restore):
+            outcome = RESOURCE.run_heavy_command(
+                ["/usr/bin/true"], 10.0, FakeMetrics([RESOURCE.PressureReading(1, "normal")]),
+                store, runner, FakeClock(), {},
+            )
+        self.assertEqual(outcome.exit_code, 128 + signal.SIGHUP)
+        self.assertEqual(outcome.event.reason, "cancelled")
+        self.assertFalse(outcome.event.command_started)
+        self.assertEqual(outcome.event.pressure, "normal")
+        self.assertEqual(runner.invocations, [])
+        self.assertEqual(store._counter, 0)
+        self.assertEqual(store.sweeps, 1)
+        self.assertEqual(signal.getsignal(signal.SIGHUP), old_handler)
+
     def test_non_finite_timeout_is_rejected(self):
         with self.assertRaises(SystemExit) as raised, redirect_stderr(io.StringIO()):
             RESOURCE.main(["run", "--wait-timeout", "nan", "--", "/usr/bin/true"])
@@ -791,6 +992,53 @@ class UseCaseUnitTests(unittest.TestCase):
 
 
 class FileStateStoreTests(unittest.TestCase):
+    def test_sweep_stale_temp_files_skips_everything_if_active(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = RESOURCE.FileStateStore(root, stale_temp_max_age_seconds=60.0)
+            stale = ("result.old", "result.old.pending", ".active.old")
+            protected = ("result.new", "history.v1.lock", "history.v1.2026-12-11.000001.jsonl")
+            for name in (*stale, *protected):
+                path = root / name
+                path.touch()
+                modified = 99.0 if name == "result.new" else 30.0
+                os.utime(path, (modified, modified))
+            (root / "parallel").mkdir()
+            (root / "result.directory").mkdir()
+            store.write_active(["true"], "running", "active", "2026-12-11")
+            self.assertEqual(store.sweep_stale_temp_files(100.0), 0)
+            self.assertTrue(all((root / name).exists() for name in stale))
+            store.clear_active("active")
+            self.assertEqual(store.sweep_stale_temp_files(100.0), 3)
+            self.assertTrue(all(not (root / name).exists() for name in stale))
+            self.assertTrue(all((root / name).exists() for name in (*protected, "parallel", "result.directory")))
+
+    def test_read_history_events_is_read_only_for_segments_and_legacy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "state"
+            store = RESOURCE.FileStateStore(root)
+            self.assertEqual(store.read_history_events("2026-12-11"), ((), 0))
+            self.assertEqual(store.sweep_stale_temp_files(), 0)
+            self.assertFalse(root.exists())
+            root.mkdir()
+            stamp = FakeClock().utc_now()
+            first = RESOURCE.build_history_event("first", 0, 1, RESOURCE.GuardProgress(), 0, stamp)
+            second = RESOURCE.build_history_event("second", 0, 1, RESOURCE.GuardProgress(), 0, stamp)
+            old = RESOURCE.build_history_event("old", 0, 1, RESOURCE.GuardProgress(), 0, stamp - timedelta(days=1))
+            segment = root / "history.v1.2026-12-11.000001.jsonl"
+            legacy = root / "history.v1.previous.jsonl"
+            expired = root / "history.v1.2026-12-10.000001.jsonl"
+            segment.write_text(json.dumps(first.to_dict()) + "\ninvalid\n")
+            legacy.write_text(json.dumps(second.to_dict()) + "\n" + json.dumps(old.to_dict()) + "\n")
+            expired.write_text("ignored\n")
+
+            def snapshot():
+                return {path.name: (path.stat().st_mtime_ns, path.read_bytes()) for path in root.iterdir()}
+
+            before = snapshot()
+            self.assertEqual(store.read_history_events("2026-12-11"), ((first, second), 1))
+            self.assertEqual(snapshot(), before)
+
     def test_history_removes_expired_records_and_preserves_recent_legacy_records(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -978,6 +1226,11 @@ class GuardSubprocessTests(unittest.TestCase):
             )
 
     def test_guard_termination_reaches_direct_child(self):
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signum=signum):
+                self.check_guard_child_signal(signum)
+
+    def check_guard_child_signal(self, signum):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             store = RESOURCE.FileStateStore(root)
@@ -990,7 +1243,7 @@ class GuardSubprocessTests(unittest.TestCase):
                 process_group=None,
                 structured_result=True,
             )
-            timer = threading.Timer(0.25, os.kill, args=(os.getpid(), signal.SIGTERM))
+            timer = threading.Timer(0.25, os.kill, args=(os.getpid(), signum))
             timer.start()
             try:
                 outcome = RESOURCE.execute_guarded_command(
@@ -1003,9 +1256,19 @@ class GuardSubprocessTests(unittest.TestCase):
                 )
             finally:
                 timer.cancel()
-            self.assertEqual(outcome.exit_code, -signal.SIGTERM)
+            self.assertEqual(outcome.exit_code, 128 + signum)
+            self.assertEqual(outcome.progress.reason, "cancelled")
+            result, missing = store.read_guard_result(inv.result_file)
+            self.assertFalse(missing)
+            self.assertEqual(result.code, 128 + signum)
+            self.assertEqual(result.reason, "cancelled")
 
     def test_guard_termination_interrupts_memory_wait(self):
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signum=signum):
+                self.check_guard_memory_wait_signal(signum)
+
+    def check_guard_memory_wait_signal(self, signum):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             store = RESOURCE.FileStateStore(root)
@@ -1019,7 +1282,7 @@ class GuardSubprocessTests(unittest.TestCase):
                 process_group=None,
                 structured_result=True,
             )
-            timer = threading.Timer(0.1, os.kill, args=(os.getpid(), signal.SIGTERM))
+            timer = threading.Timer(0.1, os.kill, args=(os.getpid(), signum))
             timer.start()
             try:
                 outcome = RESOURCE.execute_guarded_command(
@@ -1032,7 +1295,7 @@ class GuardSubprocessTests(unittest.TestCase):
                 )
             finally:
                 timer.cancel()
-            self.assertEqual(outcome.exit_code, 128 + signal.SIGTERM)
+            self.assertEqual(outcome.exit_code, 128 + signum)
             self.assertLess(time.monotonic() - started, 1.0)
 
 
@@ -1131,10 +1394,12 @@ class ResourceSemIntegrationTests(unittest.TestCase):
                 f"path={str(SCRIPT)!r}\n"
                 "spec=importlib.util.spec_from_loader('resource_launcher',SourceFileLoader('resource_launcher',path))\n"
                 "module=importlib.util.module_from_spec(spec);sys.modules[spec.name]=module;spec.loader.exec_module(module)\n"
+                "class StaticMetrics(module.MacOSSysctlMetrics):\n"
+                "    def memory_pressure(self): return module.PressureReading(1, 'normal')\n"
                 "state_dir=pathlib.Path(sys.argv[1])\n"
                 "store=module.FileStateStore(state_dir)\n"
                 "runner=module.GnuSemSlotRunner(state_dir, store.active_file_path, helper_path=pathlib.Path(sys.argv[2]))\n"
-                "raise SystemExit(module.main(['run','--wait-timeout','5','--',*sys.argv[3:]], store=store, slot_runner=runner))\n",
+                "raise SystemExit(module.main(['run','--wait-timeout','5','--',*sys.argv[3:]], store=store, slot_runner=runner, metrics=StaticMetrics()))\n",
                 encoding="utf-8",
             )
             processes = []
@@ -1183,19 +1448,35 @@ class ResourceSemIntegrationTests(unittest.TestCase):
                 runner = RESOURCE.GnuSemSlotRunner(root, store.active_file_path, helper_path=helper)
                 with redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(
-                        RESOURCE.main(["run", "--wait-timeout", "1", "--", *command], store=store, slot_runner=runner),
+                        RESOURCE.main(
+                            ["run", "--wait-timeout", "0", "--", *command],
+                            store=store, slot_runner=runner, metrics=StaticNormalMetrics(1, "normal"),
+                        ),
                         75,
                     )
                 self.assertIn("shared slot wait timed out", err.getvalue())
             finally:
                 holder.wait(timeout=6)
 
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(
+                    RESOURCE.main(
+                        ["run", "--wait-timeout", "0", "--", *command],
+                        store=store, slot_runner=runner, metrics=StaticNormalMetrics(2, "warning"),
+                    ),
+                    75,
+                )
+            self.assertIn("memory pressure is warning", err.getvalue())
+
             warn_runner = RESOURCE.GnuSemSlotRunner(
                 root, store.active_file_path, helper_path=self._normal_helper(root, pressure=(2, "warning"))
             )
             with redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(
-                    RESOURCE.main(["run", "--wait-timeout", "1", "--", *command], store=store, slot_runner=warn_runner),
+                    RESOURCE.main(
+                        ["run", "--wait-timeout", "1", "--", *command],
+                        store=store, slot_runner=warn_runner, metrics=StaticNormalMetrics(1, "normal"),
+                    ),
                     75,
                 )
             self.assertIn("memory pressure is warning", err.getvalue())
@@ -1209,15 +1490,47 @@ class ResourceSemIntegrationTests(unittest.TestCase):
                     ["run", "--wait-timeout", "3", "--", "/bin/sh", "-c", "exit 75"],
                     store=store,
                     slot_runner=exit75_runner,
+                    metrics=StaticNormalMetrics(1, "normal"),
                 ),
                 75,
             )
             records = read_history(root)
-            self.assertEqual([r["reason"] for r in records], ["slot_timeout", "memory_timeout", "command_exit"])
-            self.assertEqual([r["command_started"] for r in records], [False, False, True])
-            self.assertIsNone(records[0]["memory_wait_ms"])
-            self.assertGreater(records[1]["memory_wait_ms"], 0)
-            self.assertEqual(records[1]["blocked_pressure"], "warning")
+            self.assertEqual([r["reason"] for r in records], ["slot_timeout", "memory_timeout", "memory_timeout", "command_exit"])
+            self.assertEqual([r["command_started"] for r in records], [False, False, False, True])
+            self.assertGreaterEqual(records[0]["memory_wait_ms"], 0)
+            self.assertIsNone(records[1]["slot_wait_ms"])
+            self.assertIsNotNone(records[2]["slot_wait_ms"])
+            self.assertGreater(records[2]["memory_wait_ms"], 0)
+            self.assertEqual(records[2]["blocked_pressure"], "warning")
+
+    def test_pre_slot_memory_wait_does_not_occupy_shared_slot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = RESOURCE.FileStateStore(root)
+            marker = root / "other-job-ran"
+            runner = RESOURCE.GnuSemSlotRunner(root, helper_path=self._normal_helper(root))
+
+            class CheckingClock(FakeClock):
+                def sleep(self, seconds):
+                    self_outer.assertFalse(store.active_file_path.exists())
+                    self_outer.assertFalse((root / "parallel").exists())
+                    code = RESOURCE.main(
+                        ["run", "--wait-timeout", "0", "--", "/usr/bin/touch", str(marker)],
+                        store=store, slot_runner=runner, metrics=StaticNormalMetrics(1, "normal"),
+                    )
+                    self_outer.assertEqual(code, 0)
+                    super().sleep(seconds)
+
+            self_outer = self
+            clock = CheckingClock()
+            outcome = RESOURCE.run_heavy_command(
+                ["/usr/bin/false"], 1.0, StaticNormalMetrics(2, "warning"), store, runner, clock,
+                os.environ, install_signal_handlers=False,
+            )
+            self.assertTrue(marker.exists())
+            self.assertEqual(outcome.event.reason, "memory_timeout")
+            self.assertIsNone(outcome.event.slot_wait_ms)
+            self.assertFalse(store.active_file_path.exists())
 
     def test_cancelled_waiter_does_not_strand_semaphore(self):
         temporary = tempfile.TemporaryDirectory()
@@ -1243,6 +1556,12 @@ class ResourceSemIntegrationTests(unittest.TestCase):
         self.assertEqual(recovered.returncode, 0)
 
     def test_outer_runner_cancellation_kills_command_group(self):
+        self.check_outer_runner_cancellation(signal.SIGTERM)
+
+    def test_outer_runner_sighup_cancels_and_cleans_result_file(self):
+        self.check_outer_runner_cancellation(signal.SIGHUP)
+
+    def check_outer_runner_cancellation(self, signum):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             store = RESOURCE.FileStateStore(root)
@@ -1255,7 +1574,7 @@ class ResourceSemIntegrationTests(unittest.TestCase):
                 deadline = time.monotonic() + 3
                 while not pids.exists() and time.monotonic() < deadline:
                     time.sleep(0.02)
-                os.kill(os.getpid(), signal.SIGTERM)
+                os.kill(os.getpid(), signum)
 
             canceller = threading.Thread(target=cancel_when_started, daemon=True)
             canceller.start()
@@ -1264,10 +1583,11 @@ class ResourceSemIntegrationTests(unittest.TestCase):
                     ["run", "--wait-timeout", "5", "--", *command],
                     store=store,
                     slot_runner=runner,
+                    metrics=StaticNormalMetrics(1, "normal"),
                 )
             finally:
                 canceller.join(timeout=1)
-            self.assertEqual(returncode, 128 + signal.SIGTERM)
+            self.assertEqual(returncode, 128 + signum)
             shell_pid, sleep_pid = map(int, pids.read_text(encoding="utf-8").split())
             for pid in (shell_pid, sleep_pid):
                 self.assert_process_not_running(pid)
@@ -1277,6 +1597,8 @@ class ResourceSemIntegrationTests(unittest.TestCase):
                 env={**os.environ, "PARALLEL_HOME": str(root / "parallel")},
             )
             self.assertEqual(recovered.returncode, 0)
+            self.assertFalse(list(root.glob("result.*")))
+            self.assertFalse(store.active_file_path.exists())
             (record,) = read_history(root)
             self.assertEqual(record["reason"], "cancelled")
             self.assertTrue(record["command_started"])
@@ -1303,6 +1625,7 @@ class ResourceSemIntegrationTests(unittest.TestCase):
                     ["run", "--wait-timeout", "5", "--", "/bin/sh", "-c", f"sleep 30 & echo $$ $! > {pids}; wait"],
                     store=store,
                     slot_runner=runner,
+                    metrics=StaticNormalMetrics(1, "normal"),
                 )
             finally:
                 canceller.join(timeout=1)
@@ -1335,6 +1658,7 @@ class ResourceSemIntegrationTests(unittest.TestCase):
                     ["run", "--wait-timeout", "5", "--", "/usr/bin/touch", str(target_marker)],
                     store=store,
                     slot_runner=runner,
+                    metrics=StaticNormalMetrics(1, "normal"),
                 )
             finally:
                 canceller.join(timeout=1)

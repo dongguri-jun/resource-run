@@ -18,6 +18,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -33,14 +34,13 @@ import uuid
 # (No OS calls, no filesystem/subprocess I/O, no stdout/stderr printing)
 # ============================================================================
 
-STATE_DIR: Final[Path] = Path.home() / "Library" / "Caches" / "resource-runner"
-ACTIVE_FILE: Final[Path] = STATE_DIR / "active.json"
-SEMAPHORE_ID: Final[str] = f"codex-resource-heavy-{os.getuid()}"
 SCHEMA_VERSION: Final[int] = 1
 RESULT_PROTOCOL_VERSION: Final[str] = "1"
 DEFAULT_WAIT_TIMEOUT_SECONDS: Final[float] = 300.0
 DEFAULT_SWAP_SAMPLE_SECONDS: Final[float] = 0.35
 PARALLEL_LIMIT: Final[int] = 1
+CANCEL_SIGNALS: Final[tuple[signal.Signals, ...]] = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+STALE_TEMP_MAX_AGE_SECONDS: Final[float] = 3600.0
 HISTORY_DAYS: Final[int] = 30
 HISTORY_MAX_BYTES: Final[int] = 1_000_000_000
 HISTORY_SEGMENT_BYTES: Final[int] = 16 * 1024 * 1024
@@ -507,6 +507,88 @@ class HistoryEvent:
         }
 
 
+class DurationSummaryDict(TypedDict):
+    count: int
+    min_ms: int | None
+    p50_ms: int | None
+    p90_ms: int | None
+    max_ms: int | None
+
+
+@dataclass(frozen=True)
+class DurationSummary:
+    count: int
+    min_ms: int | None
+    p50_ms: int | None
+    p90_ms: int | None
+    max_ms: int | None
+
+    def to_dict(self) -> DurationSummaryDict:
+        return {
+            "count": self.count,
+            "min_ms": self.min_ms,
+            "p50_ms": self.p50_ms,
+            "p90_ms": self.p90_ms,
+            "max_ms": self.max_ms,
+        }
+
+
+class HistorySummaryDict(TypedDict):
+    days: int
+    cutoff_day: str
+    total_runs: int
+    started_runs: int
+    blocked_runs: int
+    reasons: dict[str, int]
+    exit_codes: dict[str, int]
+    pressures: dict[str, int]
+    blocked_pressures: dict[str, int]
+    wait_ms: DurationSummaryDict
+    slot_wait_ms: DurationSummaryDict
+    memory_wait_ms: DurationSummaryDict
+    run_ms: DurationSummaryDict
+    latest_timestamp: str | None
+    corrupt_lines: int
+
+
+@dataclass(frozen=True)
+class HistorySummary:
+    days: int
+    cutoff_day: str
+    total_runs: int
+    started_runs: int
+    blocked_runs: int
+    reasons: dict[str, int]
+    exit_codes: dict[str, int]
+    pressures: dict[str, int]
+    blocked_pressures: dict[str, int]
+    wait_ms: DurationSummary
+    slot_wait_ms: DurationSummary
+    memory_wait_ms: DurationSummary
+    run_ms: DurationSummary
+    latest_timestamp: str | None
+    corrupt_lines: int
+
+    def to_dict(self) -> HistorySummaryDict:
+        return {
+            "days": self.days,
+            "cutoff_day": self.cutoff_day,
+            "total_runs": self.total_runs,
+            "started_runs": self.started_runs,
+            "blocked_runs": self.blocked_runs,
+            "reasons": self.reasons,
+            "exit_codes": self.exit_codes,
+            "pressures": self.pressures,
+            "blocked_pressures": self.blocked_pressures,
+            "wait_ms": self.wait_ms.to_dict(),
+            "slot_wait_ms": self.slot_wait_ms.to_dict(),
+            "memory_wait_ms": self.memory_wait_ms.to_dict(),
+            "run_ms": self.run_ms.to_dict(),
+            "latest_timestamp": self.latest_timestamp,
+            "corrupt_lines": self.corrupt_lines,
+        }
+
+
 @dataclass(frozen=True)
 class HistorySegment:
     day: str
@@ -662,6 +744,8 @@ def build_history_event(
     progress: GuardProgress,
     now_mono: float,
     now_utc: datetime,
+    *,
+    slot_requested: float | None = None,
 ) -> HistoryEvent:
     reason: RunReason = progress.reason if progress.reason is not None else "runner_error"
     raw_code = progress.code if progress.code is not None else int(ExitCode.RUNNER_ERROR)
@@ -670,6 +754,20 @@ def build_history_event(
     started = progress.started
     decided = progress.decided if progress.decided is not None else now_mono
     slot_wait_ended = decided if reason == "slot_timeout" else acquired
+    slot_wait_ms = None
+    memory_wait_ms = None
+    if reason != "legacy_result":
+        slot_wait_started = submitted if slot_requested is None else slot_requested
+        if slot_wait_ended is not None:
+            slot_wait_ms = elapsed_ms(slot_wait_started, slot_wait_ended)
+        if acquired is not None:
+            memory_wait_ms = elapsed_ms(acquired, decided)
+        if slot_requested is not None:
+            memory_wait_ms = elapsed_ms(submitted, slot_requested) + (memory_wait_ms or 0)
+        elif acquired is None and progress.pressure is not None and reason in (
+            "memory_timeout", "admission_timeout", "cancelled"
+        ):
+            memory_wait_ms = elapsed_ms(submitted, decided)
     timestamp = now_utc.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     return HistoryEvent(
         schema_version=SCHEMA_VERSION,
@@ -682,11 +780,122 @@ def build_history_event(
         blocked_pressure=progress.blocked_pressure,
         timeout_seconds=wait_timeout,
         wait_ms=elapsed_ms(submitted, decided) if reason != "legacy_result" else None,
-        slot_wait_ms=elapsed_ms(submitted, slot_wait_ended) if slot_wait_ended is not None else None,
-        memory_wait_ms=elapsed_ms(acquired, decided) if acquired is not None else None,
+        slot_wait_ms=slot_wait_ms,
+        memory_wait_ms=memory_wait_ms,
         run_ms=elapsed_ms(started, progress.finished if progress.finished is not None else now_mono)
         if started is not None
         else None,
+    )
+
+
+def select_stale_temp_paths(
+    entries: Sequence[tuple[Path, float]],
+    now_epoch: float,
+    max_age_seconds: float,
+    *,
+    exclude: frozenset[Path] = frozenset(),
+) -> tuple[Path, ...]:
+    return tuple(
+        path for path, mtime in entries
+        if path not in exclude and now_epoch - mtime >= max_age_seconds
+    )
+
+
+def parse_history_event_line(raw_line: str) -> HistoryEvent | None:
+    try:
+        raw: object = json.loads(raw_line)
+    except ValueError:
+        return None
+    data = _as_json_dict(raw)
+    if data is None or data.keys() != HistoryEventDict.__required_keys__:
+        return None
+    schema_version = _parse_int_opt(data["schema_version"])
+    stamp = data["timestamp"]
+    run_id = data["run_id"]
+    reason = _parse_reason_opt(data["reason"])
+    code = _parse_int_opt(data["exit_code"])
+    started = data["command_started"]
+    pressure = _parse_pressure_opt(data["pressure"])
+    blocked = _parse_pressure_opt(data["blocked_pressure"])
+    if schema_version != SCHEMA_VERSION or not isinstance(stamp, str) or not isinstance(run_id, str):
+        return None
+    if reason is None or code is None or (started is not None and not isinstance(started, bool)):
+        return None
+    if (pressure is None and data["pressure"] is not None) or (
+        blocked is None and data["blocked_pressure"] is not None
+    ):
+        return None
+    try:
+        parsed_stamp = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        timeout = _parse_float_opt(data["timeout_seconds"])
+    except (ValueError, OverflowError):
+        return None
+    if parsed_stamp.utcoffset() != timedelta(0) or stamp[:10] != parsed_stamp.date().isoformat():
+        return None
+    if timeout is None or not math.isfinite(timeout) or timeout < 0:
+        return None
+    for key in ("wait_ms", "slot_wait_ms", "memory_wait_ms", "run_ms"):
+        value = data[key]
+        duration = _parse_int_opt(value)
+        if value is not None and (duration is None or duration < 0):
+            return None
+    return HistoryEvent(
+        schema_version, stamp, run_id, reason, code, started, pressure, blocked, timeout,
+        _parse_int_opt(data["wait_ms"]), _parse_int_opt(data["slot_wait_ms"]),
+        _parse_int_opt(data["memory_wait_ms"]), _parse_int_opt(data["run_ms"]),
+    )
+
+
+def history_cutoff_day(today: date, days: int) -> str:
+    return date.fromordinal(max(1, today.toordinal() - days + 1)).isoformat()
+
+
+def summarize_durations(values: Sequence[int | None]) -> DurationSummary:
+    xs = sorted(value for value in values if value is not None)
+    count = len(xs)
+    if not count:
+        return DurationSummary(0, None, None, None, None)
+    return DurationSummary(count, xs[0], xs[count // 2], xs[int((count - 1) * 0.9)], xs[-1])
+
+
+def summarize_history_events(
+    events: Sequence[HistoryEvent],
+    *,
+    days: int,
+    today: date,
+    corrupt_lines: int = 0,
+) -> HistorySummary:
+    cutoff_day = history_cutoff_day(today, days)
+    recent = [event for event in events if event.timestamp[:10] >= cutoff_day]
+    reasons: dict[str, int] = {}
+    exit_codes: dict[str, int] = {}
+    pressures: dict[str, int] = {}
+    blocked_pressures: dict[str, int] = {}
+    for event in recent:
+        for counts, key in (
+            (reasons, event.reason),
+            (exit_codes, str(event.exit_code)),
+            (pressures, event.pressure),
+            (blocked_pressures, event.blocked_pressure),
+        ):
+            if key is not None:
+                counts[key] = counts.get(key, 0) + 1
+    return HistorySummary(
+        days=days,
+        cutoff_day=cutoff_day,
+        total_runs=len(recent),
+        started_runs=sum(event.command_started is True for event in recent),
+        blocked_runs=sum(reasons.get(reason, 0) for reason in ("slot_timeout", "memory_timeout", "admission_timeout")),
+        reasons=reasons,
+        exit_codes=exit_codes,
+        pressures=pressures,
+        blocked_pressures=blocked_pressures,
+        wait_ms=summarize_durations([event.wait_ms for event in recent]),
+        slot_wait_ms=summarize_durations([event.slot_wait_ms for event in recent]),
+        memory_wait_ms=summarize_durations([event.memory_wait_ms for event in recent]),
+        run_ms=summarize_durations([event.run_ms for event in recent]),
+        latest_timestamp=max((event.timestamp for event in recent), default=None),
+        corrupt_lines=corrupt_lines,
     )
 
 
@@ -801,6 +1010,8 @@ class StateStorePort(Protocol):
     ) -> None: ...
     def read_guard_result(self, result_file: Path) -> tuple[GuardProgress, bool]: ...
     def append_history(self, event: HistoryEvent) -> None: ...
+    def read_history_events(self, cutoff_day: str) -> tuple[tuple[HistoryEvent, ...], int]: ...
+    def sweep_stale_temp_files(self, now_epoch: float | None = None) -> int: ...
 
 
 class RunningProcessPort(Protocol):
@@ -875,6 +1086,17 @@ def get_status_snapshot(
     )
 
 
+def get_history_summary(
+    store: StateStorePort,
+    clock: ClockPort,
+    *,
+    days: int = HISTORY_DAYS,
+) -> HistorySummary:
+    today = clock.utc_now().astimezone(timezone.utc).date()
+    events, corrupt_lines = store.read_history_events(history_cutoff_day(today, days))
+    return summarize_history_events(events, days=days, today=today, corrupt_lines=corrupt_lines)
+
+
 def execute_guarded_command(
     invocation: GuardInvocation,
     metrics: MetricsPort,
@@ -928,21 +1150,20 @@ def execute_guarded_command(
     stop_event = threading.Event()
     old_handlers: dict[signal.Signals, object] = {}
 
-    if install_signal_handlers:
-        def stop(signum: int, _frame: FrameType | None) -> None:
-            sig_state.set(signum)
-            stop_event.set()
-            running = child_ref.get()
-            if running is not None and running.poll() is None:
-                try:
-                    running.send_signal(signum)
-                except ProcessLookupError:
-                    pass
-
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            old_handlers[sig] = signal.signal(sig, stop)
+    def stop(signum: int, _frame: FrameType | None) -> None:
+        sig_state.set(signum)
+        stop_event.set()
+        running = child_ref.get()
+        if running is not None and running.poll() is None:
+            try:
+                running.send_signal(signum)
+            except ProcessLookupError:
+                pass
 
     try:
+        if install_signal_handlers:
+            for sig in CANCEL_SIGNALS:
+                old_handlers[sig] = signal.signal(sig, stop)
         while True:
             reading = metrics.memory_pressure()
             progress = progress.with_updates(pressure=reading.label)
@@ -978,6 +1199,8 @@ def execute_guarded_command(
             return finish(int(ExitCode.CANNOT_EXECUTE), "spawn_error")
 
         child_ref.set(child)
+        if (caught := sig_state.current()) is not None:
+            stop(caught, None)
         progress = progress.with_updates(started=clock.monotonic())
         running_warning = False
         try:
@@ -993,6 +1216,8 @@ def execute_guarded_command(
 
         returncode = child.wait()
         progress = progress.with_updates(finished=clock.monotonic())
+        if (caught := sig_state.current()) is not None:
+            return finish(signal_exit_code(caught), "cancelled", running_state_warning=running_warning)
         return finish(returncode, "command_exit", running_state_warning=running_warning)
     finally:
         for sig, handler in old_handlers.items():
@@ -1008,6 +1233,8 @@ def finalize_run(
     progress: GuardProgress,
     store: StateStorePort,
     clock: ClockPort,
+    *,
+    slot_requested: float | None = None,
 ) -> RunOutcome:
     event = build_history_event(
         run_id=run_id,
@@ -1016,6 +1243,7 @@ def finalize_run(
         progress=progress,
         now_mono=clock.monotonic(),
         now_utc=clock.utc_now(),
+        slot_requested=slot_requested,
     )
     history_write_failed = False
     try:
@@ -1032,72 +1260,146 @@ def finalize_run(
 def run_heavy_command(
     command: Sequence[str],
     wait_timeout: float,
+    metrics: MetricsPort,
     store: StateStorePort,
     slot_runner: SlotRunnerPort,
     clock: ClockPort,
     caller_env: Mapping[str, str],
     *,
     run_id: str | None = None,
+    install_signal_handlers: bool = True,
 ) -> RunOutcome:
     if caller_env.get("RESOURCE_RUN_ACTIVE") == "1":
         return RunOutcome(exit_code=int(ExitCode.USAGE), preflight_error="nested_invocation")
     if not slot_runner.is_available():
         return RunOutcome(exit_code=int(ExitCode.UNAVAILABLE), preflight_error="missing_sem")
 
-    store.ensure_ready()
     submitted = clock.monotonic()
-    result_file = store.create_result_path()
+    deadline = submitted + wait_timeout
+    allow_immediate = wait_timeout == 0
     effective_run_id = run_id if run_id is not None else uuid.uuid4().hex
-    invocation = GuardInvocation(
-        command=tuple(command),
-        result_file=result_file,
-        deadline=submitted + wait_timeout,
-        run_id=effective_run_id,
-        allow_immediate=(wait_timeout == 0),
-        process_group=None,
-        structured_result=True,
-        active_file=store.active_file_path,
-    )
+    pre_blocked: PressureLabel | None = None
+    last_label: PressureLabel | None = None
+    sig_state = _SignalState()
+    stop_event = threading.Event()
+    old_handlers: dict[signal.Signals, object] = {}
+    result_file: Path | None = None
+
+    def stop(signum: int, _frame: FrameType | None) -> None:
+        sig_state.set(signum)
+        stop_event.set()
 
     try:
-        slot_outcome = slot_runner.run_in_slot(invocation, wait_timeout, caller_env)
-        if slot_outcome.spawn_failed:
-            return finalize_run(
-                effective_run_id,
-                submitted,
-                wait_timeout,
-                GuardProgress(code=int(ExitCode.RUNNER_ERROR), reason="runner_error"),
-                store,
-                clock,
-            )
+        try:
+            if install_signal_handlers:
+                for sig in CANCEL_SIGNALS:
+                    old_handlers[sig] = signal.signal(sig, stop)
+            while True:
+                reading = metrics.memory_pressure()
+                now = clock.monotonic()
+                last_label = reading.label
+                reason: RunReason
+                code = int(ExitCode.TIMEOUT)
+                if (caught := sig_state.current()) is not None:
+                    reason = "cancelled"
+                    code = signal_exit_code(caught)
+                elif is_memory_pressure_allowed(reading.label):
+                    if now <= deadline or allow_immediate:
+                        break
+                    reason = "admission_timeout"
+                else:
+                    pre_blocked = reading.label
+                    if now < deadline:
+                        delay = min(5.0, max(0.05, deadline - now))
+                        if install_signal_handlers:
+                            stop_event.wait(delay)
+                        else:
+                            clock.sleep(delay)
+                        continue
+                    reason = "memory_timeout"
 
-        progress, missing_result = store.read_guard_result(result_file)
-        if slot_outcome.interrupted_signal is not None:
-            cmd_started = "unknown" if progress.acquired is None else progress.command_started
-            progress = progress.with_updates(
-                code=signal_exit_code(slot_outcome.interrupted_signal),
-                reason="cancelled",
-                command_started=cmd_started,
+                progress = GuardProgress(
+                    pressure=reading.label, blocked_pressure=pre_blocked, decided=now,
+                    command_started="false", code=code, reason=reason,
+                )
+                return finalize_run(effective_run_id, submitted, wait_timeout, progress, store, clock)
+        finally:
+            for sig, handler in old_handlers.items():
+                if callable(handler) or isinstance(handler, int):
+                    signal.signal(sig, handler)
+
+        # A signal delivered after the loop's break but before handler restoration
+        # was caught by our handler; honour it instead of dropping it.
+        if (caught := sig_state.current()) is not None:
+            progress = GuardProgress(
+                pressure=last_label, blocked_pressure=pre_blocked, decided=clock.monotonic(),
+                command_started="false", code=signal_exit_code(caught), reason="cancelled",
             )
-        elif progress.code is None:
-            if slot_runner.is_slot_timeout(slot_outcome.returncode, missing_result):
-                progress = GuardProgress(code=int(ExitCode.TIMEOUT), reason="slot_timeout")
-            else:
-                cmd_started = "unknown" if progress.command_started == "unset" else progress.command_started
+            return finalize_run(effective_run_id, submitted, wait_timeout, progress, store, clock)
+
+        slot_requested = clock.monotonic()
+        remaining_timeout = max(0.0, deadline - slot_requested)
+        store.ensure_ready()
+        result_file = store.create_result_path()
+        invocation = GuardInvocation(
+            command=tuple(command),
+            result_file=result_file,
+            deadline=deadline,
+            run_id=effective_run_id,
+            allow_immediate=allow_immediate,
+            process_group=None,
+            structured_result=True,
+            active_file=store.active_file_path,
+        )
+        slot_outcome = slot_runner.run_in_slot(invocation, remaining_timeout, caller_env)
+        if slot_outcome.spawn_failed:
+            progress = GuardProgress(code=int(ExitCode.RUNNER_ERROR), reason="runner_error")
+        else:
+            progress, missing_result = store.read_guard_result(result_file)
+            if slot_outcome.interrupted_signal is not None:
+                cmd_started = "unknown" if progress.acquired is None else progress.command_started
                 progress = progress.with_updates(
-                    code=int(ExitCode.RUNNER_ERROR),
-                    reason="runner_error",
+                    code=signal_exit_code(slot_outcome.interrupted_signal),
+                    reason="cancelled",
                     command_started=cmd_started,
                 )
-        return finalize_run(effective_run_id, submitted, wait_timeout, progress, store, clock)
+            elif progress.code is None:
+                if slot_runner.is_slot_timeout(slot_outcome.returncode, missing_result):
+                    progress = GuardProgress(code=int(ExitCode.TIMEOUT), reason="slot_timeout")
+                else:
+                    cmd_started = "unknown" if progress.command_started == "unset" else progress.command_started
+                    progress = progress.with_updates(
+                        code=int(ExitCode.RUNNER_ERROR),
+                        reason="runner_error",
+                        command_started=cmd_started,
+                    )
+        if pre_blocked is not None and progress.blocked_pressure is None:
+            progress = progress.with_updates(blocked_pressure=pre_blocked)
+        return finalize_run(
+            effective_run_id, submitted, wait_timeout, progress, store, clock, slot_requested=slot_requested,
+        )
     finally:
-        store.cleanup_result_path(result_file)
-        store.clear_active(effective_run_id)
+        try:
+            if result_file is not None:
+                try:
+                    store.cleanup_result_path(result_file)
+                finally:
+                    store.clear_active(effective_run_id)
+        finally:
+            try:
+                store.sweep_stale_temp_files()
+            except OSError:
+                pass
 
 
 # ============================================================================
 # Section 4: Infrastructure Adapters & Presentation (CLI)
 # ============================================================================
+
+STATE_DIR: Final[Path] = Path.home() / "Library" / "Caches" / "resource-runner"
+ACTIVE_FILE: Final[Path] = STATE_DIR / "active.json"
+SEMAPHORE_ID: Final[str] = f"codex-resource-heavy-{os.getuid()}"
+
 
 class SystemClock:
     def monotonic(self) -> float:
@@ -1175,12 +1477,14 @@ class FileStateStore:
         history_days: int = HISTORY_DAYS,
         segment_bytes: int = HISTORY_SEGMENT_BYTES,
         max_bytes: int = HISTORY_MAX_BYTES,
+        stale_temp_max_age_seconds: float = STALE_TEMP_MAX_AGE_SECONDS,
     ) -> None:
         self.state_dir = state_dir
         self._active_file = active_file if active_file is not None else state_dir / "active.json"
         self.history_days = history_days
         self.segment_bytes = segment_bytes
         self.max_bytes = max_bytes
+        self.stale_temp_max_age_seconds = stale_temp_max_age_seconds
 
     @property
     def active_file_path(self) -> Path:
@@ -1301,6 +1605,55 @@ class FileStateStore:
         if parsed is not None:
             return GuardProgress.from_wire_dict(parsed), False
         return GuardProgress(), False
+
+    def sweep_stale_temp_files(self, now_epoch: float | None = None) -> int:
+        if self.read_active() is not None or not self.state_dir.is_dir():
+            return 0
+        now = time.time() if now_epoch is None else now_epoch
+        entries: list[tuple[Path, float]] = []
+        for path in self.state_dir.iterdir():
+            if not path.name.startswith(("result.", ".active.")):
+                continue
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                entries.append((path, info.st_mtime))
+        deleted = 0
+        for path in select_stale_temp_paths(
+            entries, now, self.stale_temp_max_age_seconds, exclude=frozenset({self._active_file}),
+        ):
+            if self.read_active() is not None:
+                break
+            path.unlink(missing_ok=True)
+            deleted += 1
+        return deleted
+
+    def read_history_events(self, cutoff_day: str) -> tuple[tuple[HistoryEvent, ...], int]:
+        events: list[HistoryEvent] = []
+        corrupt_lines = 0
+        legacy_paths = [self.state_dir / name for name in ("history.v1.previous.jsonl", "history.v1.jsonl")]
+        segment_paths: list[Path] = []
+        for path in sorted(self.state_dir.glob("history.v1.*.jsonl")):
+            match = HISTORY_NAME.fullmatch(path.name)
+            if match is not None and match[1] >= cutoff_day:
+                segment_paths.append(path)
+        for path in [*segment_paths, *legacy_paths]:
+            try:
+                with path.open("rb") as stream:
+                    for line in stream:
+                        try:
+                            event = parse_history_event_line(line.decode("utf-8"))
+                        except UnicodeDecodeError:
+                            event = None
+                        if event is None:
+                            corrupt_lines += 1
+                        elif event.timestamp[:10] >= cutoff_day:
+                            events.append(event)
+            except FileNotFoundError:
+                continue
+        return tuple(events), corrupt_lines
 
     def _migrate_legacy_history(self, cutoff_day: str) -> None:
         for name in ("history.v1.previous.jsonl", "history.v1.jsonl"):
@@ -1438,15 +1791,13 @@ class GnuSemSlotRunner:
             "_guard-exec",
         ]
         launcher_cmd = [sys.executable, "-c", self.SEM_LAUNCHER, *sem_invocation]
-        try:
-            process = subprocess.Popen(launcher_cmd, env=environment, start_new_session=True)
-        except OSError:
-            return SlotExecutionOutcome(spawn_failed=True)
-
+        process: subprocess.Popen[bytes] | None = None
         sig_state = _SignalState()
 
         def stop(signum: int, _frame: FrameType | None) -> None:
             sig_state.set(signum)
+            if process is None:
+                return
             try:
                 # GNU sem can keep waiting after SIGTERM. Kill this isolated process
                 # group so neither a queued semaphore nor its command is orphaned.
@@ -1454,10 +1805,19 @@ class GnuSemSlotRunner:
             except ProcessLookupError:
                 pass
 
-        old_handlers: dict[signal.Signals, object] = {
-            sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)
-        }
+        old_handlers: dict[signal.Signals, object] = {}
         try:
+            for sig in CANCEL_SIGNALS:
+                old_handlers[sig] = signal.signal(sig, stop)
+            if (caught := sig_state.current()) is not None:
+                return SlotExecutionOutcome(interrupted_signal=caught)
+            try:
+                process = subprocess.Popen(launcher_cmd, env=environment, start_new_session=True)
+            except OSError:
+                caught = sig_state.current()
+                return SlotExecutionOutcome(spawn_failed=caught is None, interrupted_signal=caught)
+            if (caught := sig_state.current()) is not None:
+                stop(caught, None)
             process.wait()
         finally:
             for sig, handler in old_handlers.items():
@@ -1480,6 +1840,12 @@ class StatusCommand:
 
 
 @dataclass(frozen=True)
+class HistoryCommand:
+    days: int
+    as_json: bool
+
+
+@dataclass(frozen=True)
 class RunCommand:
     wait_timeout: float
     command: tuple[str, ...]
@@ -1490,7 +1856,7 @@ class InternalGuardCommand:
     pass
 
 
-ParsedCliCommand = StatusCommand | RunCommand | InternalGuardCommand
+ParsedCliCommand = StatusCommand | HistoryCommand | RunCommand | InternalGuardCommand
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1502,6 +1868,9 @@ def build_parser() -> argparse.ArgumentParser:
     status = commands.add_parser("status", help="print a read-only resource snapshot")
     status.add_argument("--json", action="store_true", help="print machine-readable JSON")
     status.add_argument("--fast", action="store_true", help="skip sampling swap activity")
+    history = commands.add_parser("history", help="summarize recorded runs without changing history")
+    history.add_argument("--days", type=int, default=HISTORY_DAYS, metavar="N")
+    history.add_argument("--json", action="store_true", help="print machine-readable JSON")
     run = commands.add_parser("run", help="run one heavy command through the shared Mac-wide slot")
     run.add_argument("--wait-timeout", type=float, default=DEFAULT_WAIT_TIMEOUT_SECONDS, metavar="SECONDS")
     run.add_argument("command", nargs=argparse.REMAINDER)
@@ -1519,6 +1888,11 @@ def parse_cli_args(argv: Sequence[str]) -> ParsedCliCommand:
         as_json = bool(getattr(arguments, "json", False))
         fast = bool(getattr(arguments, "fast", False))
         return StatusCommand(as_json=as_json, fast=fast)
+    if action == "history":
+        days: object = getattr(arguments, "days", None)
+        if not isinstance(days, int) or days < 1:
+            cli_parser.error("--days must be a positive integer")
+        return HistoryCommand(days=days, as_json=bool(getattr(arguments, "json", False)))
     wait_timeout_raw: object = getattr(arguments, "wait_timeout", None)
     if not isinstance(wait_timeout_raw, (int, float)) or isinstance(wait_timeout_raw, bool):
         cli_parser.error("--wait-timeout must be a finite non-negative number")
@@ -1545,6 +1919,34 @@ def format_status_text(snapshot: StatusSnapshot) -> str:
     line1 = f"memory={snapshot.pressure.label} heavy_job_allowed={allowed}"
     line2 = f"load_1m={snapshot.cpu.load_1m:.2f} active={active_payload or 'none'}"
     return f"{line1}\n{line2}"
+
+
+def format_history_text(summary: HistorySummary) -> str:
+    lines = [
+        f"Run history since {summary.cutoff_day} UTC ({summary.days} days)",
+        f"Total runs: {summary.total_runs} | Started: {summary.started_runs} | Blocked: {summary.blocked_runs}",
+    ]
+    for label, counts in (
+        ("Reasons", summary.reasons),
+        ("Exit codes", summary.exit_codes),
+        ("Pressures", summary.pressures),
+        ("Blocked pressures", summary.blocked_pressures),
+    ):
+        entries = ", ".join(f"{key}={value}" for key, value in sorted(counts.items()))
+        lines.append(f"{label}: {entries or 'none'}")
+    for label, duration in (
+        ("Total wait", summary.wait_ms),
+        ("Slot wait", summary.slot_wait_ms),
+        ("Memory wait", summary.memory_wait_ms),
+        ("Run time", summary.run_ms),
+    ):
+        if duration.count:
+            lines.append(
+                f"{label} (ms, n={duration.count}): min={duration.min_ms}, "
+                f"p50={duration.p50_ms}, p90={duration.p90_ms}, max={duration.max_ms}"
+            )
+    lines.append(f"Latest: {summary.latest_timestamp or 'none'} | Corrupt lines: {summary.corrupt_lines}")
+    return "\n".join(lines)
 
 
 def format_guard_diagnostics(outcome: GuardOutcome) -> tuple[str, ...]:
@@ -1692,12 +2094,15 @@ def run_heavy(
     command: list[str],
     wait_timeout: float,
     helper_path: Path | None = None,
+    *,
+    metrics: MetricsPort | None = None,
 ) -> int:
     store = default_store()
     slot_runner = GnuSemSlotRunner(STATE_DIR, ACTIVE_FILE, helper_path=helper_path)
     outcome = run_heavy_command(
         command=command,
         wait_timeout=wait_timeout,
+        metrics=metrics if metrics is not None else MacOSSysctlMetrics(),
         store=store,
         slot_runner=slot_runner,
         clock=SystemClock(),
@@ -1742,6 +2147,11 @@ def main(
             print(format_status_text(snapshot))
         return int(ExitCode.OK)
 
+    if isinstance(parsed, HistoryCommand):
+        summary = get_history_summary(effective_store, effective_clock, days=parsed.days)
+        print(json.dumps(summary.to_dict(), sort_keys=True) if parsed.as_json else format_history_text(summary))
+        return int(ExitCode.OK)
+
     runner_state_dir = effective_store.state_dir if isinstance(effective_store, FileStateStore) else STATE_DIR
     effective_runner = (
         slot_runner
@@ -1751,6 +2161,7 @@ def main(
     outcome = run_heavy_command(
         command=parsed.command,
         wait_timeout=parsed.wait_timeout,
+        metrics=metrics if metrics is not None else MacOSSysctlMetrics(),
         store=effective_store,
         slot_runner=effective_runner,
         clock=effective_clock,

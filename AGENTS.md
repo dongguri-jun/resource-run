@@ -17,7 +17,7 @@
 - **Section 2 — Ports (`typing.Protocol`)**:
   - `ClockPort`, `MetricsPort`, `StateStorePort`, `RunningProcessPort`, `ProcessPort`, `SlotRunnerPort` 인터페이스를 정의합니다.
 - **Section 3 — Application Use Cases**:
-  - `get_status_snapshot`, `execute_guarded_command`, `finalize_run`, `run_heavy_command`는 Section 1과 Section 2의 Port에만 의존합니다.
+  - `get_status_snapshot`, `get_history_summary`, `execute_guarded_command`, `finalize_run`, `run_heavy_command`는 Section 1과 Section 2의 Port에만 의존합니다.
   - Use Case 내부에서 `print()`를 호출하지 마세요. 진단 정보는 결과 객체(`GuardOutcome`, `RunOutcome`)로 반환합니다.
 - **Section 4 — Infrastructure Adapters & Presentation (CLI)**:
   - `SystemClock`, `MacOSSysctlMetrics`, `FileStateStore`, `SystemProcessAdapter`, `GnuSemSlotRunner`와 CLI 파싱·포맷터·Composition Root를 둡니다.
@@ -26,12 +26,15 @@
 
 다음 요소는 [DESIGN.md](DESIGN.md)에 정의된 호환 계약 및 핵심 도메인 규칙입니다.
 
-1. **Admission 규칙**: `is_memory_pressure_allowed`, `decide_admission` (메모리 압력 `"normal"` 여부와 공용 슬롯 점유 상태 판단)
-2. **종료 코드 규약 (`ExitCode`)**: `0` (`OK`), `64` (`USAGE`), `69` (`UNAVAILABLE`), `70` (`RUNNER_ERROR`), `75` (`TIMEOUT`), `126` (`CANNOT_EXECUTE`), `127` (`NOT_FOUND`), 시그널 종료 `128 + signal`
+1. **Admission 규칙**: `is_memory_pressure_allowed`, `decide_admission` (메모리 압력 `"normal"` 여부와 공용 슬롯 점유 상태 판단), 슬롯 요청 전 메모리 대기와 슬롯 획득 후 재확인
+2. **종료 코드 규약 (`ExitCode`)**: `0` (`OK`), `64` (`USAGE`), `69` (`UNAVAILABLE`), `70` (`RUNNER_ERROR`), `75` (`TIMEOUT`), `126` (`CANNOT_EXECUTE`), `127` (`NOT_FOUND`), 시그널 종료 `128 + signal`, `CANCEL_SIGNALS`의 SIGINT·SIGTERM·SIGHUP 취소
 3. **환경변수 및 워커 제한**: `WORKER_LIMITS`, `INTERNAL_ENV_KEYS`, `compute_worker_env`
 4. **공용 슬롯 및 활성 상태 메타데이터**: `SEMAPHORE_ID`, `PARALLEL_HOME`, `active.json` (`0o600` 권한, `pid`/`executable`/`state`/`started_at`/`run_id`)
 5. **실행기-가드 간 프로토콜**: `GuardInvocation`, `GuardProgress` wire 직렬화(`RESOURCE_RESULT_VERSION=1` 구조화 JSON 및 구버전 정수 종료 코드 양방향 호환)
 6. **실행 이력 v1 및 프라이버시**: `HistoryEvent`, `history.v1.YYYY-MM-DD.NNNNNN.jsonl`, `history.v1.lock`, `plan_history_retention` (UTC 30일·세그먼트 16MiB·총량 1GB 제한, 레거시 이력 마이그레이션, `0o600` 권한, **명령 이름·인자·경로·환경변수·입출력 비저장**)
+
+7. **읽기 전용 이력 조회**: `parse_history_event_line`, `summarize_history_events`, `get_history_summary`는 v1 형식과 UTC 조회 범위를 유지하며, 조회에서 파일 쓰기나 잠금을 하지 않습니다.
+8. **임시 파일 정리**: `select_stale_temp_paths`와 `sweep_stale_temp_files`는 활성 작업을 보호하며 지정된 이름의 오래된 임시 파일만 정리합니다.
 
 ### 보호 영역 변경 시 필수 행동 규칙
 
