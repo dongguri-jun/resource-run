@@ -1,0 +1,37 @@
+name: Apple Silicon 릴리스 빌드
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Mac 환경과 빌드 도구 확인
+        run: |
+          test "$(uname -m)" = arm64
+          sysctl -n hw.memsize
+          df -h .
+          rustc --version
+          cargo --version
+      - name: 경로를 정리한 릴리스 빌드 및 테스트
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$GITHUB_WORKSPACE=/source"
+          cargo build --release --locked -j 2
+          cargo test --release --locked -j 2 -- --test-threads=2
+          target/release/resource --version
+          target/release/resource status --fast --json
+          codesign --verify target/release/resource
+          shasum -a 256 target/release/resource
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: resource-macos-arm64
+          path: target/release/resource
+          if-no-files-found: error
+          retention-days: 3
