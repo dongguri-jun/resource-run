@@ -2,7 +2,27 @@
 
 여러 프로젝트에서 동시에 빌드와 테스트를 실행할 때, 같은 macOS 사용자 계정의 무거운 작업을 한 번에 하나씩 시작하는 명령줄 도구입니다. Rust 실행기가 기존 Python 버전과 같은 공용 슬롯을 사용하고 macOS의 메모리 압력이 정상으로 돌아올 때까지 기다립니다.
 
-## 실행
+## Apple Silicon Mac에 설치하기
+
+M 시리즈 Mac에서 터미널을 열고 아래 세 줄을 붙여 넣으세요. Rust, Python, Homebrew, 관리자 권한이 필요하지 않습니다.
+
+```sh
+curl -fsSL https://github.com/dongguri-jun/resource-run/releases/download/v0.2.0/install.sh | /bin/sh
+export PATH="$HOME/.local/bin:$PATH"
+resource --version
+```
+
+`resource 0.2.0`이 표시되면 설치된 상태입니다. 기본 셸인 zsh에서 새 터미널을 열 때도 명령을 사용하려면 `~/.local/bin`이 PATH에 없는 경우에만 위의 `export` 한 줄을 `~/.zshrc`에 추가하세요.
+
+[설치 스크립트](https://github.com/dongguri-jun/resource-run/blob/v0.2.0/install.sh)는 압축 파일의 SHA-256을 확인한 뒤 `~/.local/bin/resource`에 실행 파일 하나를 설치합니다. 같은 경로의 다른 파일이나 심볼릭 링크는 덮어쓰지 않습니다. 구버전을 교체하려면 기존 파일을 먼저 다른 이름으로 옮기세요.
+
+직접 설치하려면 [압축 파일](https://github.com/dongguri-jun/resource-run/releases/download/v0.2.0/resource-run-v0.2.0-macos-arm64.tar.gz)과 [SHA256SUMS](https://github.com/dongguri-jun/resource-run/releases/download/v0.2.0/SHA256SUMS)를 내려받으세요. `shasum -a 256 resource-run-v0.2.0-macos-arm64.tar.gz` 결과를 대조하고, 압축을 푼 뒤 `resource` 파일을 `~/.local/bin/`으로 옮기세요.
+
+배포 파일은 Apple Silicon 전용이며 Apple의 개발자 ID 서명과 공증을 받지 않았습니다. macOS가 실행을 제한하면 [소스 빌드 방법](https://github.com/dongguri-jun/resource-run/tree/v0.2.0#build)을 이용하세요.
+
+<a id="build"></a>
+
+## 소스에서 빌드하기
 
 기본 구현은 macOS용 Rust 실행 파일입니다. 빌드할 때 Rust와 Cargo가 필요합니다. 빌드한 파일은 Python과 GNU Parallel 없이 실행됩니다. Rust는 macOS API를 직접 호출하며 GNU Parallel 20260922의 공용 슬롯 형식과 호환됩니다. Python 3.10 이상과 GNU Parallel을 사용하는 기존 [bin/resource](bin/resource)는 성능 비교와 롤백용으로 유지합니다.
 
