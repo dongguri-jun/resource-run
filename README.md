@@ -6,22 +6,22 @@ Terminals, Codex, Claude Code, and Orca share the same slot when they use the sa
 
 ## Install on a Mac with Apple silicon
 
-Paste these three lines into Terminal. The [v0.2.0 release](https://github.com/dongguri-jun/resource-run/releases/tag/v0.2.0) works without Rust, Python, Homebrew, or administrator privileges.
+Paste these three lines into Terminal. The [v0.3.0 release](https://github.com/dongguri-jun/resource-run/releases/tag/v0.3.0) works without Rust, Python, Homebrew, or administrator privileges.
 
 ```sh
-curl -fsSL https://github.com/dongguri-jun/resource-run/releases/download/v0.2.0/install.sh | /bin/sh
+curl -fsSL https://github.com/dongguri-jun/resource-run/releases/download/v0.3.0/install.sh | /bin/sh
 export PATH="$HOME/.local/bin:$PATH"
 resource --version
 ```
 
-You should see `resource 0.2.0`. To make the command available in future zsh sessions, add the `export` line to `~/.zshrc` if `~/.local/bin` is missing from your PATH.
+You should see `resource 0.3.0`. To make the command available in future zsh sessions, add the `export` line to `~/.zshrc` if `~/.local/bin` is missing from your PATH.
 
-The [installer](install.sh) checks the archive's SHA-256 digest and installs one executable at `~/.local/bin/resource`. It leaves other files and symbolic links at that path untouched. To replace an older version, back it up and move it out of the way first.
+The [installer](install.sh) checks the archive's SHA-256 digest and installs one executable at `~/.local/bin/resource`. It leaves other files and symbolic links at that path untouched. To upgrade from v0.2.0, wait for your current jobs to finish, move the old executable to a backup location, and run the three commands above. Keep the backup until you have verified the new version.
 
 ### Manual installation
 
-1. Download the [Apple silicon archive](https://github.com/dongguri-jun/resource-run/releases/download/v0.2.0/resource-run-v0.2.0-macos-arm64.tar.gz) and [SHA256SUMS](https://github.com/dongguri-jun/resource-run/releases/download/v0.2.0/SHA256SUMS).
-2. Run `shasum -a 256 resource-run-v0.2.0-macos-arm64.tar.gz` and compare the result with the archive's entry in `SHA256SUMS`.
+1. Download the [Apple silicon archive](https://github.com/dongguri-jun/resource-run/releases/download/v0.3.0/resource-run-v0.3.0-macos-arm64.tar.gz) and [SHA256SUMS](https://github.com/dongguri-jun/resource-run/releases/download/v0.3.0/SHA256SUMS).
+2. Run `shasum -a 256 resource-run-v0.3.0-macos-arm64.tar.gz` and compare the result with the archive's entry in `SHA256SUMS`.
 3. If the hashes match, extract the archive and move `resource` into `~/.local/bin/`. Follow the PATH instructions above.
 
 The prebuilt executable is ad hoc signed. It has no Apple Developer ID signature or notarization. If macOS blocks it, you can [build from source](#build-from-source).
@@ -49,7 +49,7 @@ SIGINT, SIGTERM, and SIGHUP cancel the wait or stop the running command's proces
 
 ## Waiting profiles and the queue (v0.3.0)
 
-These options are available in the Rust v0.3.0 source build. The v0.2.0 release installer above still installs the earlier version. Check `resource --version` before using profiles.
+Profiles and queue management require resource-run 0.3.0 or later. Existing commands keep the 300-second start timeout.
 
 | Profile | Start budget | Typical use |
 |---|---:|---|
