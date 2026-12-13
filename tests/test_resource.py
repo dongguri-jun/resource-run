@@ -1,5 +1,6 @@
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta, timezone
+import fcntl
 import importlib.util
 from importlib.machinery import SourceFileLoader
 import io
@@ -1719,6 +1720,27 @@ class RustPythonCompatibilityTests(unittest.TestCase):
             env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
         )
 
+    def _queue(self, environment: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
+        result = subprocess.run(
+            [str(self.rust), "queue", "--json"], env=environment, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertIsInstance(payload, dict)
+        return result, payload
+
+    def _diagnostics(self, environment: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
+        result = subprocess.run(
+            [str(self.rust), "diagnostics", "--json"], env=environment, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertIsInstance(payload, dict)
+        self.assertIsInstance(payload.get("events"), list)
+        return result, payload
+
     def test_status_and_history_are_read_only_and_keep_cli_shape(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory) / "home"
@@ -1818,6 +1840,220 @@ class RustPythonCompatibilityTests(unittest.TestCase):
             self.assertEqual(len(records), 2)
             self.assertEqual([r["exit_code"] for r in records], [0, 64])
             self.assertTrue(all(r["command_started"] for r in records))
+
+    def test_rust_profiles_report_default_and_explicit_timeouts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "home"
+            home.mkdir()
+            environment = self._env(home)
+            self._require_normal_pressure(environment)
+
+            expected_timeouts: dict[str, int | None] = {
+                "default": 300,
+                "interactive": 900,
+                "batch": 1800,
+                "quick": 5,
+                "background": None,
+            }
+            for profile, timeout_seconds in expected_timeouts.items():
+                arguments = [str(self.rust), "run"]
+                if profile != "default":
+                    arguments.extend(["--profile", profile])
+                result = subprocess.run(
+                    [*arguments, "--", "/usr/bin/true"], env=environment, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                _, diagnostics = self._diagnostics(environment)
+                events = diagnostics["events"]
+                self.assertIsInstance(events, list)
+                self.assertTrue(events)
+                event = events[0]
+                self.assertIsInstance(event, dict)
+                self.assertEqual(event["profile"], profile)
+                self.assertEqual(event["timeout_seconds"], timeout_seconds)
+                self.assertEqual(event["exit_code"], 0)
+                self.assertFalse(event["coalesced"])
+
+            explicit = subprocess.run(
+                [str(self.rust), "run", "--profile", "quick", "--wait-timeout", "4", "--", "/usr/bin/true"],
+                env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8,
+            )
+            self.assertEqual(explicit.returncode, 0, explicit.stderr)
+            _, diagnostics = self._diagnostics(environment)
+            events = diagnostics["events"]
+            self.assertIsInstance(events, list)
+            self.assertTrue(events)
+            event = events[0]
+            self.assertIsInstance(event, dict)
+            self.assertEqual(event["profile"], "quick")
+            self.assertEqual(event["timeout_seconds"], 4)
+
+            started = home / "background-holder-started"
+            holder = subprocess.Popen(
+                [str(self.rust), "run", "--wait-timeout", "4", "--", "/bin/sh", "-c",
+                 'touch "$1"; sleep 0.35', "sh", str(started)],
+                env=environment,
+            )
+            deadline = time.monotonic() + 3
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(started.exists())
+            background = subprocess.run(
+                [str(self.rust), "run", "--profile", "background", "--", "/usr/bin/true"],
+                env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8,
+            )
+            self.assertEqual(holder.wait(timeout=3), 0)
+            self.assertEqual(background.returncode, 0, background.stderr)
+
+            rejected = subprocess.run(
+                [str(self.rust), "run", "--profile", "interactive", "--coalesce-key", "not-background", "--", "/usr/bin/true"],
+                env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
+            )
+            self.assertEqual(rejected.returncode, 2)
+
+    def test_rust_background_coalescing_and_queue_privacy(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            home.mkdir()
+            environment = self._env(home)
+            self._require_normal_pressure(environment)
+            key = "opaque-coalesce-key"
+            secret = "queue-must-not-disclose-this-argument"
+            starts = root / "starts"
+            marker = root / "started"
+            command = ["/bin/sh", "-c", 'touch "$1"; printf x >> "$2"; sleep 0.9; exit 42', "sh",
+                       str(marker), str(starts), secret]
+
+            leader = subprocess.Popen(
+                [str(self.rust), "run", "--profile", "background", "--coalesce-key", key, "--", *command],
+                env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            deadline = time.monotonic() + 3
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(marker.exists(), "coalesced leader did not start")
+
+            independent = subprocess.run(
+                [str(self.rust), "run", "--wait-timeout", "0.08", "--", "/usr/bin/true"],
+                env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
+            )
+            self.assertEqual(independent.returncode, 75, independent.stderr)
+            other_key = subprocess.run(
+                [str(self.rust), "run", "--profile", "background", "--wait-timeout", "0.08",
+                 "--coalesce-key", "different-opaque-key", "--", "/usr/bin/true"],
+                env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
+            )
+            self.assertEqual(other_key.returncode, 75, other_key.stderr)
+            duplicate = subprocess.Popen(
+                [str(self.rust), "run", "--profile", "background", "--coalesce-key", key, "--", "/usr/bin/false"],
+                env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            time.sleep(0.05)
+            state = self._state(home)
+            before_query = {path: path.read_bytes() for path in state.iterdir() if path.is_file()}
+            queue_result, queue = self._queue(environment)
+            diagnostics_result, diagnostics = self._diagnostics(environment)
+            after_query = {path: path.read_bytes() for path in state.iterdir() if path.is_file()}
+            self.assertEqual(before_query, after_query, "queue or diagnostics query wrote state")
+            self.assertIn("waiting", queue)
+            self.assertIn("running", queue)
+            self.assertEqual(queue["waiting"], [])
+            self.assertIsInstance(queue["running"], dict)
+            self.assertEqual(queue["running"]["followers"], 1)
+            for data in before_query.values():
+                self.assertNotIn(key.encode(), data)
+                self.assertNotIn(secret.encode(), data)
+            for output in (queue_result.stdout, diagnostics_result.stdout, json.dumps(diagnostics)):
+                self.assertNotIn(key, output)
+                self.assertNotIn(secret, output)
+
+            self.assertEqual(leader.wait(timeout=4), 42)
+            self.assertEqual(duplicate.wait(timeout=4), 42)
+            self.assertEqual(starts.read_text(encoding="utf-8"), "x")
+            records = read_history(self._state(home))
+            self.assertEqual(sorted(record["exit_code"] for record in records), [42, 75, 75])
+            _, diagnostics = self._diagnostics(environment)
+            shared = [event for event in diagnostics["events"] if event["coalesced"]]
+            self.assertEqual([event["exit_code"] for event in shared], [42])
+            self.assertNotIn(key, json.dumps(diagnostics))
+            self.assertNotIn(secret, json.dumps(diagnostics))
+            _, final_queue = self._queue(environment)
+            self.assertEqual(final_queue["waiting"], [])
+            self.assertIsNone(final_queue["running"])
+
+            next_marker = root / "next-started"
+            holder = subprocess.Popen(
+                [str(self.rust), "run", "--profile", "background", "--", "/bin/sh", "-c",
+                 'touch "$1"; sleep 0.35', "sh", str(next_marker)],
+                env=environment,
+            )
+            deadline = time.monotonic() + 3
+            while not next_marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(next_marker.exists())
+            waiter = subprocess.Popen(
+                [str(self.rust), "run", "--profile", "quick", "--", "/usr/bin/true"],
+                env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            time.sleep(0.05)
+            _, queued = self._queue(environment)
+            self.assertIsInstance(queued["running"], dict)
+            self.assertIsInstance(queued["waiting"], list)
+            self.assertEqual(len(queued["waiting"]), 1)
+            waiting = queued["waiting"][0]
+            self.assertIsInstance(waiting, dict)
+            self.assertEqual(waiting["profile"], "quick")
+            self.assertEqual(waiting["position"], 1)
+            self.assertIn("run_id", waiting)
+            self.assertEqual(holder.wait(timeout=3), 0)
+            self.assertEqual(waiter.wait(timeout=3), 0)
+
+    def test_rust_queue_fifo_and_manual_promotion(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            env = self._env(home)
+            self._require_normal_pressure(env)
+            self.assertEqual(self._queue(env)[1]["waiting"], [])
+            self.assertEqual(self._diagnostics(env)[1]["events"], [])
+            state = self._state(home)
+            self.assertFalse(state.exists())
+            base = state / "parallel" / "semaphores"
+            base.mkdir(parents=True)
+            output = home / "execution-order"
+            jobs = []
+            # Hold the same metadata lock GNU sem uses, with no third worker.
+            with (base / f"id-{RESOURCE.SEMAPHORE_ID}.lock").open("wb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                for profile in ["interactive", "batch"]:
+                    jobs.append(subprocess.Popen(
+                        [str(self.rust), "run", "--profile", profile, "--wait-timeout", "5", "--",
+                         "/bin/sh", "-c", 'echo "$1" >> "$2"', "sh", profile, str(output)],
+                        env=env,
+                    ))
+                    deadline = time.monotonic() + 2
+                    while time.monotonic() < deadline:
+                        pending = self._queue(env)[1]["waiting"]
+                        if len(pending) == len(jobs):
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(len(pending), len(jobs))
+                self.assertEqual([row["profile"] for row in pending], ["interactive", "batch"])
+                self.assertFalse(output.exists())
+                promote = subprocess.run(
+                    [str(self.rust), "queue", "--promote", pending[-1]["run_id"], "--json"],
+                    env=env, capture_output=True, text=True, timeout=2, check=True,
+                )
+                self.assertEqual(json.loads(promote.stdout)["waiting"][0]["profile"], "batch")
+            for job in jobs:
+                self.assertEqual(job.wait(timeout=6), 0)
+            self.assertEqual(output.read_text().splitlines(), ["batch", "interactive"])
+            self.assertEqual(self._queue(env)[1]["waiting"], [])
+            for path in [*state.glob("queue.*"), *state.glob("diagnostics.*")]:
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(all(RESOURCE.parse_history_event_line(json.dumps(e)) is not None
+                                for e in read_history(state)))
 
     def test_rust_cancel_waiter_preserves_owner(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

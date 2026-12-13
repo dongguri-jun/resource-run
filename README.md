@@ -47,6 +47,37 @@ The runner checks memory pressure before requesting the slot and again after acq
 
 SIGINT, SIGTERM, and SIGHUP cancel the wait or stop the running command's process group. The runner limits selected worker settings. It does not enforce hard CPU or RAM limits. For remote jobs, apply the resource policy on the host that runs the command.
 
+## Waiting profiles and the queue (v0.3.0)
+
+These options are available in the Rust v0.3.0 source build. The v0.2.0 release installer above still installs the earlier version. Check `resource --version` before using profiles.
+
+| Profile | Start budget | Typical use |
+|---|---:|---|
+| `default` or omitted | 300 seconds | Existing commands |
+| `quick` | 5 seconds | Short checks |
+| `interactive` | 15 minutes | Development tasks |
+| `batch` | 30 minutes | Full builds or test suites |
+| `background` | Unlimited | Scheduled jobs that can wait for recovery |
+
+```sh
+resource run --profile interactive -- npm run build
+resource run --profile batch -- cargo test -j 2
+resource run --profile background --coalesce-key hourly-backup -- ./backup.sh
+resource queue
+resource queue --json
+resource diagnostics --limit 10
+```
+
+An explicit `--wait-timeout` overrides any profile. The runner always waits for normal pressure. Background jobs keep the calling process alive until the job finishes or is cancelled. They do not survive a reboot as saved commands. Keep the scheduler responsible for submitting the next request.
+
+Only use `--coalesce-key` for interchangeable background jobs. While a request with that key is pending or running, another caller with the same key waits for its exit code without starting a second command. The key alone defines the group, even if the arguments differ. Use distinct, non-sensitive keys for different jobs. The original caller owns the input and output streams. A duplicate can cancel its own wait without stopping the original. If the original disappears without reporting a result, the duplicate returns 70.
+
+Queued v0.3 requests run in registration order. Use `resource queue --promote RUN_ID` with an ID from `resource queue` to move a waiting request to the front. This does not interrupt a running job or bypass pressure checks. Older runners share the same execution slot but do not participate in queue ordering.
+
+After a pressure warning or observed page-outs or swap-outs while waiting, the runner caps supported worker settings at one for that command. Otherwise the cap is two. It preserves stricter settings. Explicit application flags can override environment limits.
+
+Use `resource diagnostics --json --limit 20` to inspect completed requests, including duplicates. The report includes queue depth, time spent waiting for memory, compressed memory, swap usage and growth, page-outs, swap-outs, and the selected worker cap. A missing rate means there was no reliable measurement interval. The private diagnostic logs rotate independently of run history.
+
 ## Inspect status and history
 
 ```sh

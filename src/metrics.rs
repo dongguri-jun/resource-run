@@ -6,6 +6,26 @@ use std::time::Duration;
 const SWAP_SAMPLE: Duration = Duration::from_millis(350);
 const PARALLEL_LIMIT: u8 = 1;
 
+/// A point-in-time VM sample for detailed memory-pressure diagnostics.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct Sample {
+    pub compressed_bytes: Option<u64>,
+    pub swap_used_bytes: Option<u64>,
+    pub pageouts: Option<u64>,
+    pub swapouts: Option<u64>,
+}
+
+/// Collects VM counters without delaying the caller.
+pub fn sample() -> Sample {
+    let counters = vm_counters();
+    Sample {
+        compressed_bytes: counters.and_then(|value| compressed_bytes(value.compressor_pages)),
+        swap_used_bytes: swap_used_bytes(),
+        pageouts: counters.map(|value| value.pageouts),
+        swapouts: counters.map(|value| value.swapouts),
+    }
+}
+
 /// Returns the runner's admission label for the current macOS memory pressure.
 pub fn pressure() -> &'static str {
     pressure_reading().1
@@ -146,25 +166,47 @@ fn sample_swap_activity() -> Option<Value> {
     let second = vm_counters()?;
     let elapsed = (crate::clock::monotonic() - started).max(0.001);
     Some(json!({
-        "pageouts_per_second": second.0.saturating_sub(first.0) as f64 / elapsed,
-        "swapouts_per_second": second.1.saturating_sub(first.1) as f64 / elapsed,
+        "pageouts_per_second": second.pageouts.saturating_sub(first.pageouts) as f64 / elapsed,
+        "swapouts_per_second": second.swapouts.saturating_sub(first.swapouts) as f64 / elapsed,
     }))
 }
 
-fn vm_counters() -> Option<(u64, u64)> {
+#[derive(Clone, Copy)]
+struct VmCounters {
+    pageouts: u64,
+    swapouts: u64,
+    compressor_pages: u64,
+}
+
+unsafe extern "C" {
+    fn mach_port_deallocate(
+        task: libc::mach_port_t,
+        name: libc::mach_port_t,
+    ) -> libc::kern_return_t;
+}
+
+fn vm_counters() -> Option<VmCounters> {
     let mut stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
     let mut count = libc::HOST_VM_INFO64_COUNT;
+    #[allow(deprecated)]
+    let host = unsafe { libc::mach_host_self() };
     // SAFETY: `stats` is a correctly sized output buffer; Mach writes the
     // number of integer_t elements specified by `count`.
     #[allow(deprecated)]
     let result = unsafe {
         libc::host_statistics64(
-            libc::mach_host_self(),
+            host,
             libc::HOST_VM_INFO64,
             (&mut stats as *mut libc::vm_statistics64).cast(),
             &mut count,
         )
     };
+    // SAFETY: `mach_host_self` returns a send right owned by this process.
+    // Releasing it with the current task prevents a right leak per sample.
+    #[allow(deprecated)]
+    unsafe {
+        let _ = mach_port_deallocate(libc::mach_task_self(), host);
+    }
     if result != 0 {
         return None;
     }
@@ -172,7 +214,27 @@ fn vm_counters() -> Option<(u64, u64)> {
     // references even though current Darwin field offsets happen to align.
     let pageouts = unsafe { std::ptr::addr_of!(stats.pageouts).read_unaligned() };
     let swapouts = unsafe { std::ptr::addr_of!(stats.swapouts).read_unaligned() };
-    Some((pageouts, swapouts))
+    let compressor_pages =
+        unsafe { std::ptr::addr_of!(stats.compressor_page_count).read_unaligned() };
+    Some(VmCounters {
+        pageouts,
+        swapouts,
+        compressor_pages: u64::from(compressor_pages),
+    })
+}
+
+fn compressed_bytes(compressor_pages: u64) -> Option<u64> {
+    // SAFETY: `sysconf` has no pointer arguments.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u64::try_from(page_size)
+        .ok()
+        .and_then(|page_size| pages_to_bytes(compressor_pages, page_size))
+}
+
+fn pages_to_bytes(pages: u64, page_size: u64) -> Option<u64> {
+    (page_size > 0)
+        .then_some(())
+        .and_then(|()| pages.checked_mul(page_size))
 }
 
 fn cpu_snapshot() -> (Option<i64>, [f64; 3]) {
@@ -193,7 +255,7 @@ fn cpu_snapshot() -> (Option<i64>, [f64; 3]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_text, status};
+    use super::{format_text, pages_to_bytes, status};
     use serde_json::json;
 
     #[test]
@@ -235,5 +297,12 @@ mod tests {
             format_text(&snapshot),
             "memory=normal heavy_job_allowed=true\nload_1m=1.25 active=none"
         );
+    }
+
+    #[test]
+    fn pages_to_bytes_requires_a_positive_page_size_and_avoids_overflow() {
+        assert_eq!(pages_to_bytes(3, 16_384), Some(49_152));
+        assert_eq!(pages_to_bytes(3, 0), None);
+        assert_eq!(pages_to_bytes(u64::MAX, 2), None);
     }
 }

@@ -3,11 +3,13 @@
 compile_error!("resource-run requires macOS");
 
 mod clock;
+mod diagnostics;
 mod domain;
 mod events;
 mod history;
 mod legacy;
 mod metrics;
+mod queue;
 mod runner;
 mod slot;
 mod state;
@@ -43,10 +45,31 @@ enum Action {
         #[arg(long,default_value="30",value_parser=clap::value_parser!(u64).range(1..))]
         days: u64,
     },
+    /// List live requests in FIFO order or move a waiting request to the front.
+    Queue {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, value_name = "RUN_ID")]
+        promote: Option<String>,
+    },
+    /// Show recent admission decisions and memory activity, newest first.
+    Diagnostics {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value="20",value_parser=clap::value_parser!(u32).range(1..=1000))]
+        limit: u32,
+    },
     /// Run one heavy command through the shared Mac-wide slot.
     Run {
-        #[arg(long,default_value="300",value_parser=timeout)]
-        wait_timeout: f64,
+        /// Start budgets: default 300s, interactive 900s, batch 1800s, quick 5s, background unlimited.
+        #[arg(long,value_enum,default_value_t=domain::Profile::Default)]
+        profile: domain::Profile,
+        /// Override the profile's start budget, including for background jobs.
+        #[arg(long,value_parser=timeout)]
+        wait_timeout: Option<f64>,
+        /// Share the result of a pending or running background job with this key.
+        #[arg(long, value_name = "KEY")]
+        coalesce_key: Option<String>,
         #[arg(required = true, trailing_var_arg = true)]
         command: Vec<OsString>,
     },
@@ -83,10 +106,50 @@ fn cli(action: Action) -> io::Result<i32> {
                 println!("{}", history::format_text(&summary));
             }
         }
+        Action::Queue { json, promote } => {
+            let report = match queue::snapshot(&dir, promote.as_deref()) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    eprintln!("resource: no such waiting request");
+                    return Ok(64);
+                }
+                result => result?,
+            };
+            if json {
+                println!("{report}");
+            } else {
+                println!("{}", queue::format_text(&report));
+            }
+        }
+        Action::Diagnostics { json, limit } => {
+            let report = diagnostics::recent(&dir, limit as usize)?;
+            if json {
+                println!("{report}");
+            } else {
+                println!("{}", diagnostics::format_text(&report));
+            }
+        }
         Action::Run {
+            profile,
             wait_timeout,
+            coalesce_key,
             command,
-        } => return runner::run(&dir, &command, wait_timeout),
+        } => {
+            if let Some(key) = &coalesce_key
+                && (profile != domain::Profile::Background || key.trim().is_empty())
+            {
+                eprintln!(
+                    "resource: --coalesce-key requires --profile background and a non-empty key"
+                );
+                return Ok(2);
+            }
+            return runner::run(
+                &dir,
+                &command,
+                profile,
+                wait_timeout,
+                coalesce_key.as_deref(),
+            );
+        }
         Action::Guard => return runner::guard(&dir),
     }
     Ok(0)

@@ -1,10 +1,12 @@
 use crate::{
     clock,
-    domain::{self, Outcome, Progress, RUNNER_ERROR},
+    diagnostics::{self, Measurements},
+    domain::{self, Outcome, Profile, Progress, RUNNER_ERROR},
     events::Events,
     history,
     legacy::Guard,
     metrics,
+    queue::Ticket,
     slot::{Semaphore, Slot},
     state::{self, Active},
 };
@@ -59,11 +61,13 @@ fn memory(
     deadline: f64,
     immediate: bool,
     guard: Option<&Guard>,
+    readings: &mut Measurements,
 ) -> Step {
     loop {
         check_cancel(port)?;
         let label = port.pressure();
         let now = port.now();
+        readings.observe(label, now);
         p.pressure = Some(label);
         if label != "normal" && p.blocked_pressure != Some(label) {
             p.blocked_pressure = Some(label);
@@ -83,7 +87,13 @@ fn publish(guard: Option<&Guard>, p: &Progress) -> Step {
     Ok(())
 }
 
-fn acquire(events: &mut Events, dir: &Path, deadline: f64, immediate: bool) -> Step<Slot> {
+fn acquire(
+    events: &mut Events,
+    dir: &Path,
+    deadline: f64,
+    immediate: bool,
+    ticket: &Ticket,
+) -> Step<Slot> {
     let sem = Semaphore::new(dir).map_err(|_| RUNNER_ERROR)?;
     let end = if immediate {
         clock::monotonic() + 1.
@@ -93,7 +103,10 @@ fn acquire(events: &mut Events, dir: &Path, deadline: f64, immediate: bool) -> S
     let mut delay: f64 = 0.002;
     loop {
         check_cancel(events)?;
-        if let Some(slot) = sem.try_acquire().map_err(|_| RUNNER_ERROR)? {
+        if ticket.is_head().map_err(|_| RUNNER_ERROR)?
+            && let Some(slot) = sem.try_acquire().map_err(|_| RUNNER_ERROR)?
+            && ticket.claim().map_err(|_| RUNNER_ERROR)?
+        {
             return Ok(slot);
         }
         let remaining = end - clock::monotonic();
@@ -107,14 +120,28 @@ fn acquire(events: &mut Events, dir: &Path, deadline: f64, immediate: bool) -> S
     }
 }
 
-fn command(args: &[OsString], legacy: bool) -> Command {
+fn follow(events: &mut Events, ticket: &Ticket, deadline: f64) -> Step<i32> {
+    loop {
+        check_cancel(events)?;
+        if let Some(code) = ticket.follow().map_err(|_| RUNNER_ERROR)? {
+            return Ok(code);
+        }
+        let remaining = deadline - clock::monotonic();
+        if remaining <= 0. {
+            return Err(Outcome(75, "coalesce_timeout"));
+        }
+        events.wait(remaining.min(0.1)).map_err(|_| RUNNER_ERROR)?;
+    }
+}
+
+fn command(args: &[OsString], legacy: bool, cap: i32) -> Command {
     let mut cmd = Command::new(&args[0]);
     cmd.args(&args[1..]);
     for name in domain::INTERNAL {
         cmd.env_remove(name);
     }
     for key in domain::LIMITS {
-        let limit = domain::worker_limit(&env::var(key).unwrap_or_default());
+        let limit = domain::worker_limit(&env::var(key).unwrap_or_default()).min(cap);
         cmd.env(key, limit.to_string());
     }
     cmd.env("RESOURCE_RUN_ACTIVE", "1");
@@ -171,19 +198,36 @@ struct Request<'a> {
     deadline: f64,
     immediate: bool,
     guard: Option<&'a Guard>,
+    ticket: Option<&'a Ticket>,
+    profile: Profile,
 }
 
 impl Request<'_> {
-    fn execute(&self, events: &mut Events, p: &mut Progress) -> Step<i32> {
+    fn execute(
+        &self,
+        events: &mut Events,
+        p: &mut Progress,
+        readings: &mut Measurements,
+    ) -> Step<i32> {
         let mut slot = if let Some(g) = self.guard {
             if !g.join() {
                 return Err(Outcome(126, "runner_error"));
             }
             None
         } else {
-            memory(events, p, self.deadline, self.immediate, None)?;
+            let ticket = self.ticket.ok_or(RUNNER_ERROR)?;
+            if ticket.coalesced {
+                return follow(events, ticket, self.deadline);
+            }
+            memory(events, p, self.deadline, self.immediate, None, readings)?;
             p.requested = Some(clock::monotonic());
-            Some(acquire(events, self.dir, self.deadline, self.immediate)?)
+            Some(acquire(
+                events,
+                self.dir,
+                self.deadline,
+                self.immediate,
+                ticket,
+            )?)
         };
         p.acquired = Some(clock::monotonic());
         publish(self.guard, p)?;
@@ -191,8 +235,15 @@ impl Request<'_> {
             .guard
             .map_or_else(|| self.dir.join("active.json"), |g| g.active.clone());
         let active = Active::new(active_path, self.id, &self.args[0]).map_err(|_| RUNNER_ERROR)?;
-        let mut cmd = command(self.args, self.guard.is_some());
-        memory(events, p, self.deadline, self.immediate, self.guard)?;
+        memory(
+            events,
+            p,
+            self.deadline,
+            self.immediate,
+            self.guard,
+            readings,
+        )?;
+        let mut cmd = command(self.args, self.guard.is_some(), readings.select_cap());
         p.command_started = None;
         p.decided = Some(clock::monotonic());
         publish(self.guard, p)?;
@@ -227,12 +278,14 @@ impl Request<'_> {
     }
 }
 
-fn execute(req: Request<'_>, events: &mut Events, timeout: f64, submitted: f64) -> i32 {
+fn execute(req: Request<'_>, events: &mut Events, timeout: Option<f64>, submitted: f64) -> i32 {
     let mut p = Progress {
         command_started: Some(false),
         ..Default::default()
     };
-    let outcome = match req.execute(events, &mut p) {
+    let mut readings = Measurements::new(submitted);
+    let outcome = match req.execute(events, &mut p, &mut readings) {
+        Ok(code) if req.ticket.is_some_and(|t| t.coalesced) => Outcome(code, "coalesced"),
         Ok(code) => Outcome(code, "command_exit"),
         Err(error) => error,
     };
@@ -249,15 +302,37 @@ fn execute(req: Request<'_>, events: &mut Events, timeout: f64, submitted: f64) 
         req.id,
         &clock::utc_stamp(),
         submitted,
-        timeout,
+        timeout.unwrap_or(0.),
         end,
         outcome,
     );
-    if history::append(req.dir, &event).is_err() {
+    let Some(ticket) = req.ticket else {
+        return RUNNER_ERROR.0;
+    };
+    if readings.worker_cap.is_none() {
+        readings.measure(end);
+    }
+    let previous = match ticket.finish(outcome.0, p.finished.map(|_| diagnostics::wall_ms())) {
+        Ok(value) => value,
+        Err(_) => {
+            eprintln!("resource: could not update queue state");
+            None
+        }
+    };
+    let detail = readings.record(&event, ticket, req.profile, timeout, previous);
+    if diagnostics::append(req.dir, &detail).is_err() {
+        eprintln!("resource: could not write admission diagnostics");
+    }
+    if !ticket.coalesced && history::append(req.dir, &event).is_err() {
         eprintln!("resource: could not write local run history");
     }
     let _ = state::sweep(req.dir);
     let detail = match outcome.1 {
+        "coalesced" => {
+            eprintln!("resource: shared the original background job's exit code");
+            None
+        }
+        "coalesce_timeout" => Some("timed out waiting for the original background job".into()),
         "slot_timeout" => Some("shared slot wait timed out".to_string()),
         "memory_timeout" => Some(format!(
             "memory pressure is {}",
@@ -279,7 +354,13 @@ fn execute(req: Request<'_>, events: &mut Events, timeout: f64, submitted: f64) 
     outcome.0
 }
 
-pub fn run(dir: &Path, args: &[OsString], timeout: f64) -> io::Result<i32> {
+pub fn run(
+    dir: &Path,
+    args: &[OsString],
+    profile: Profile,
+    explicit: Option<f64>,
+    key: Option<&str>,
+) -> io::Result<i32> {
     if env::var("RESOURCE_RUN_ACTIVE").as_deref() == Ok("1") {
         eprintln!("resource: nested heavy runner invocation is not allowed");
         return Ok(64);
@@ -288,14 +369,18 @@ pub fn run(dir: &Path, args: &[OsString], timeout: f64) -> io::Result<i32> {
     let submitted = clock::monotonic();
     state::private_dir(dir)?;
     let id = state::run_id();
+    let timeout = profile.timeout(explicit);
+    let ticket = Ticket::register(dir, &id, profile, key)?;
     Ok(execute(
         Request {
             dir,
             args,
             id: &id,
-            deadline: submitted + timeout,
-            immediate: timeout == 0.,
+            deadline: submitted + timeout.unwrap_or(f64::INFINITY),
+            immediate: timeout == Some(0.),
             guard: None,
+            ticket: Some(&ticket),
+            profile,
         },
         &mut events,
         timeout,
@@ -317,9 +402,11 @@ pub fn guard(dir: &Path) -> io::Result<i32> {
             deadline: g.deadline,
             immediate: g.immediate,
             guard: Some(&g),
+            ticket: None,
+            profile: Profile::Default,
         },
         &mut events,
-        0.,
+        None,
         clock::monotonic(),
     ))
 }
@@ -352,6 +439,30 @@ mod tests {
         }
     }
     #[test]
+    fn background_wait_survives_the_default_deadline_and_recovers_with_one_worker() {
+        let mut fake = Fake {
+            now: 0.,
+            recovery: 685.,
+            cancel: None,
+        };
+        let mut p = Progress::default();
+        let mut readings = Measurements::new(0.);
+        let deadline = Profile::Background.timeout(None).unwrap_or(f64::INFINITY);
+        memory(&mut fake, &mut p, deadline, false, None, &mut readings).unwrap();
+        assert_eq!(fake.now, 685.);
+        assert_eq!(p.blocked_pressure, Some("warning"));
+        assert_eq!(p.pressure, Some("normal"));
+        assert_eq!(readings.select_cap(), 1);
+        let cmd = command(&["ignored".into()], false, 1);
+        for name in domain::LIMITS {
+            assert!(
+                cmd.get_envs()
+                    .any(|(k, v)| k == name && v == Some(std::ffi::OsStr::new("1")))
+            );
+        }
+    }
+
+    #[test]
     fn shared_deadline_and_cancellation() {
         let mut fake = Fake {
             now: 0.,
@@ -359,18 +470,19 @@ mod tests {
             cancel: None,
         };
         let mut p = Progress::default();
-        memory(&mut fake, &mut p, 3., false, None).unwrap();
+        let mut m = Measurements::new(0.);
+        memory(&mut fake, &mut p, 3., false, None, &mut m).unwrap();
         assert_eq!(fake.now, 2.);
         assert_eq!(p.blocked_pressure, Some("warning"));
         fake.recovery = 4.;
         assert_eq!(
-            memory(&mut fake, &mut p, 3., false, None),
+            memory(&mut fake, &mut p, 3., false, None, &mut m),
             Err(Outcome(75, "memory_timeout"))
         );
         assert_eq!(fake.now, 3.);
         fake.cancel = Some(libc::SIGHUP);
         assert_eq!(
-            memory(&mut fake, &mut p, 3., false, None),
+            memory(&mut fake, &mut p, 3., false, None, &mut m),
             Err(Outcome(129, "cancelled"))
         );
     }

@@ -1,4 +1,4 @@
-# resource-run v0.2 design
+# resource-run v0.3 design
 
 The default runner is a standalone Rust executable for macOS. The Python v0.1 implementation remains available for comparisons and rollback. Claude Fable 5.2 reviewed the original README, runner, and tests at `20fef51`.
 
@@ -11,6 +11,26 @@ Choose the fastest design under real workloads among the options that meet the s
 If Codex is running a build, a test suite submitted through Claude Code or a terminal waits for the build to finish and for macOS to report normal memory pressure. Agents participate through their global instructions. People opt in by running `resource run -- COMMAND`. Remote sessions, including Orca sessions, follow the policy on the host that runs the work.
 
 The runner controls when jobs start. It preserves worker limits and rejects nested invocations. It does not enforce hard CPU or RAM limits after launch. Elevated or unknown memory pressure blocks admission. A wait timeout means the job never started.
+
+## v0.3 admission and scheduling
+
+Pending requests, in order of registration, share a single per-user queue. The native CLI takes a short file lock to change the queue and atomically replaces the metadata file. Reading the queue never takes a lock or creates files. Every request retains its own process, input, arguments, and credentials. The queue stores a random run ID, PID and process start time when available, UTC submission time, profile, a digest of an optional grouping key, and scheduling state. Dead or reused PIDs are filtered on read and removed by the next write. Files are private to the user.
+
+All v0.3 native requests register before the first pressure check. Only the head of the queue can obtain the shared semaphore. It rechecks its position under the queue lock after acquisition. A promotion changes only the order of pending jobs. The semaphore remains the authority for exclusion across native and legacy versions. The queue's running entry represents the slot holder, including the final pressure check. The active marker distinguishes waiting for memory from actual command execution.
+
+The start budget is 300 seconds by default, 5 for `quick`, 900 for `interactive`, 1800 for `batch`, and unlimited for `background`. An explicit timeout takes precedence. An unlimited wait keeps the requesting process alive and cancellable. No command is persisted for replay.
+
+An explicit `--coalesce-key` on a background request groups it with an existing pending or running request with the same key. Independent requests stay separate by default. The grouping key is authoritative, and its plaintext never enters queue or diagnostic files. Followers receive the original exit code only. They can cancel or time out independently. If the original process disappears before publishing its result, followers fail with code 70. This avoids repeating a job whose outcome is unknown. A later independent submission can run normally.
+
+Worker limits are selected immediately before launch. Use one worker after non-normal pressure or an increase in VM page-out or swap-out counters during admission. Otherwise retain the existing ceiling of two. Do not increase a lower user limit. The supported variables are `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `CMAKE_BUILD_PARALLEL_LEVEL`, and `CARGO_BUILD_JOBS`. An absolute swap size is insufficient to infer current activity.
+
+### Private admission diagnostics
+
+Keep the v1 history schema intact. Unlimited waits use the numeric placeholder 0 in v1. The matching diagnostic event has a null timeout, distinct from an explicit zero. Followers appear only in diagnostics so that a shared child counts once in run history.
+
+`resource diagnostics` lists the latest 20 requests by default. `--limit` accepts 1 through 1,000. Read-only queries scan two rotating files of at most 4 MiB each. Measurements are local and omit command names, arguments, paths, grouping keys, environment variables, and command I/O. A write failure cannot replace the child's exit code.
+
+Capture VM counters at submission, the first observed pressure block, and the launch decision or timeout. Compute nonnegative rate deltas only over intervals of at least 100 ms. Record time spent waiting on non-normal pressure separately from slot contention. Queue depth excludes the new request and the running job. When both timestamps exist, report the interval between the preceding native job's completion and observed pressure recovery. This measures timing only and cannot attribute memory use to an individual process.
 
 ## Rust execution path
 
@@ -54,7 +74,9 @@ Native Rust runs pass results in memory. If a Python caller is waiting in GNU se
 ```sh
 resource status [--fast] [--json]
 resource history [--days N] [--json]
-resource run [--wait-timeout SECONDS] -- COMMAND [ARGS...]
+resource queue [--json] [--promote RUN_ID]
+resource diagnostics [--json] [--limit N]
+resource run [--profile PROFILE] [--wait-timeout SECONDS] [--coalesce-key KEY] -- COMMAND [ARGS...]
 ```
 
 The default start timeout is 300 seconds. A timeout before launch returns 75. Failure to communicate a result between the caller and guard returns 70. A command that starts returns its own exit code, or `128 + signal` for signal termination. A child that returns 75 has the history reason `command_exit`.

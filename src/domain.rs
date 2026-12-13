@@ -1,6 +1,38 @@
 //! Pure admission decisions, worker limits and v1 timing semantics.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Profile {
+    #[default]
+    Default,
+    Interactive,
+    Batch,
+    Background,
+    Quick,
+}
+
+impl Profile {
+    pub fn timeout(self, explicit: Option<f64>) -> Option<f64> {
+        explicit.or(match self {
+            Self::Default => Some(300.),
+            Self::Interactive => Some(900.),
+            Self::Batch => Some(1800.),
+            Self::Quick => Some(5.),
+            Self::Background => None,
+        })
+    }
+}
+
+/// Avoid an absolute swap threshold: an idle Mac can retain old swap files.
+pub fn worker_cap(recovered: bool, swapouts: Option<u64>, pageouts: Option<u64>) -> i32 {
+    if recovered || swapouts.is_some_and(|v| v > 0) || pageouts.is_some_and(|v| v > 0) {
+        1
+    } else {
+        2
+    }
+}
 
 pub const LIMITS: [&str; 5] = [
     "OMP_NUM_THREADS",
@@ -92,6 +124,28 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profile_budgets_accept_explicit_zero() {
+        use Profile::*;
+        for (profile, budget) in [
+            (Default, Some(300.)),
+            (Interactive, Some(900.)),
+            (Batch, Some(1800.)),
+            (Quick, Some(5.)),
+            (Background, None),
+        ] {
+            assert_eq!(profile.timeout(None), budget);
+            assert_eq!(profile.timeout(Some(0.)), Some(0.));
+        }
+    }
+    #[test]
+    fn worker_policy_uses_recent_activity() {
+        assert_eq!(worker_cap(false, Some(0), Some(0)), 2);
+        assert_eq!(worker_cap(true, None, None), 1);
+        assert_eq!(worker_cap(false, Some(1), None), 1);
+        assert_eq!(worker_cap(false, None, Some(1)), 1);
+        assert_eq!(worker_limit("1").min(worker_cap(false, None, None)), 1);
+    }
     #[test]
     fn only_normal_can_start_even_with_zero_budget() {
         for label in ["unknown", "critical", "warning"] {
