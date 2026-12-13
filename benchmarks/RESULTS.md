@@ -1,24 +1,36 @@
-# Python과 Rust 실행기 성능 비교
+# Python and Rust benchmark results
 
-2026년 12월 13일 같은 Mac에서 Python 기준본 `eae8b74`와 Rust 0.2.0 릴리스 빌드를 측정했다. Rust는 언어 전환과 함께 외부 명령 호출, GNU sem 실행, 별도 가드 프로세스와 결과 파일 전달을 실행 경로에서 제거했다. 배율은 이 변경을 모두 포함한다.
+On December 13, 2026, we compared the Python runner at `eae8b74` with a local Rust 0.2.0 release build on the same Mac. Rust reads system metrics directly and manages the slot and child process itself. The speedups include these changes as well as the change in language.
 
-- macOS 27.0.1 arm64, 논리 코어 11개
-- Python 3.11.15, GNU Parallel 20260922
-- rustc 1.98.1, Cargo.lock 고정, `cargo build --release --offline --locked -j 2`
-- Rust 실행 파일 SHA-256 `c84e3bf2b6751a40c4570634697faeb31ce901264b067df676c6634a37206767`
-- Hyperfine 1.20.0, 셸 없이 실행, 각 구현별로 임시 홈과 같은 내용의 이력 1,000건 사용
-- [측정 코드](compare.py)로 각 항목을 Python → Rust, Rust → Python 순서로 측정했다. 각 묶음별 첫 1회는 예열에 사용했다. 모든 측정 명령은 정상 종료했다. Hyperfine이 일부 이상값을 보고해 표본을 제외하지 않고 중앙값과 p95를 함께 기록했다.
-
-| 항목 | 버전별 횟수 | Python 중앙값 | Rust 중앙값 | Python p95 | Rust p95 | 중앙값 배율 |
+| Operation | Runs per version | Python median | Rust median | Python p95 | Rust p95 | Median speedup |
 |---|---:|---:|---:|---:|---:|---:|
-| 빠른 상태 JSON | 30 | 49.848ms | 2.039ms | 89.705ms | 2.409ms | 24.45배 |
-| 이력 1,000건 JSON | 20 | 46.271ms | 3.593ms | 49.245ms | 3.737ms | 12.88배 |
-| 스왑 표본 포함 상태 JSON | 10 | 448.641ms | 364.627ms | 458.594ms | 371.122ms | 1.23배 |
-| `run -- /usr/bin/true` | 30 | 212.938ms | 3.752ms | 235.695ms | 3.977ms | 56.76배 |
-| `run -- /bin/sleep 1` | 6 | 1,284.908ms | 1,025.503ms | 1,302.468ms | 1,030.722ms | 1.25배 |
+| Fast status, JSON | 30 | 49.848 ms | 2.039 ms | 89.705 ms | 2.409 ms | 24.45× |
+| History, 1,000 records, JSON | 20 | 46.271 ms | 3.593 ms | 49.245 ms | 3.737 ms | 12.88× |
+| Status with swap sampling, JSON | 10 | 448.641 ms | 364.627 ms | 458.594 ms | 371.122 ms | 1.23× |
+| `run -- /usr/bin/true` | 30 | 212.938 ms | 3.752 ms | 235.695 ms | 3.977 ms | 56.76× |
+| `run -- /bin/sleep 1` | 6 | 1,284.908 ms | 1,025.503 ms | 1,302.468 ms | 1,030.722 ms | 1.25× |
 
-시간은 프로세스 시작과 종료를 포함한다. p95는 오름차순에서 표본 수의 95%를 올림한 순위다. 일반 상태 조회는 두 구현 모두 350ms의 표본 수집 시간을 포함한다. 표본 수가 적은 항목에서는 p95가 최댓값이다.
+Both versions spend 350 ms sampling swap activity in the standard status command. All timings include process startup and shutdown. The one-second sleep illustrates how the benefit of lower startup overhead shrinks as the command itself takes longer.
 
-별도로 `/usr/bin/time -l`에서 최대 상주 메모리(RSS)를 각 5회 측정했다. 중앙값은 빠른 상태 조회에서 28.66 → 2.59MiB, 이력 조회에서 29.25 → 2.86MiB였다. 이는 해당 명령의 수치이며 시스템 전체 메모리 절감량을 뜻하지 않는다.
+## Peak resident memory
 
-메모리 경고가 지속되는 시간, 다른 작업이 슬롯을 점유한 시간, 실제 빌드나 테스트 자체의 처리량은 이 측정에서 비교하지 않았다. 이 결과로 기존 메모리 경고 시간 초과 건수가 얼마나 줄어들지 판단할 수 없다.
+We measured each command five times with `/usr/bin/time -l`. The table shows the median of the peak resident set sizes for each command. System-wide memory use was outside the scope of this measurement.
+
+| Operation | Python | Rust |
+|---|---:|---:|
+| Fast status | 28.66 MiB | 2.59 MiB |
+| History, 1,000 records | 29.25 MiB | 2.86 MiB |
+
+## Environment and method
+
+- macOS 27.0.1, arm64, 11 logical cores
+- Python 3.11.15 and GNU Parallel 20260922
+- rustc 1.98.1 with pinned dependencies, built with `cargo build --release --offline --locked -j 2`
+- Local benchmark binary SHA-256 `c84e3bf2b6751a40c4570634697faeb31ce901264b067df676c6634a37206767`. Use the release's `SHA256SUMS` to verify downloads.
+- Hyperfine 1.20.0 with shell execution disabled
+
+The [benchmark script](compare.py) gave each version its own temporary home directory and the same 1,000 history records. It ran Python first in one round and Rust first in the next, excluding one warm-up per batch. Every measured command succeeded. Hyperfine flagged some outliers. We retained all measured samples.
+
+The p95 value is the sample at rank `ceil(0.95 × n)` in ascending order, counting from one. For the six- and ten-run samples, that value is the maximum.
+
+These measurements exclude sustained memory warnings, contention for the shared slot, and real build or test throughput. They cannot predict how often a job will time out under memory pressure.

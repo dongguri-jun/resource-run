@@ -1,4 +1,4 @@
-name: Apple Silicon 릴리스 빌드
+name: Build for Apple silicon
 on:
   workflow_dispatch:
 
@@ -13,14 +13,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Mac 환경과 빌드 도구 확인
+      - name: Check the Mac and build tools
         run: |
           test "$(uname -m)" = arm64
           sysctl -n hw.memsize
           df -h .
           rustc --version
           cargo --version
-      - name: 경로를 정리한 릴리스 빌드 및 테스트
+      - name: Build and test the release with remapped paths
         run: |
           export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$GITHUB_WORKSPACE=/source"
           cargo build --release --locked -j 2

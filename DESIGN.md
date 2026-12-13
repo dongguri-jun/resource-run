@@ -1,65 +1,103 @@
-# resource-run v0.2 설계
+# resource-run v0.2 design
 
-Claude Fable 5.2가 커밋 `20fef51`의 README, 실행기, 테스트를 정적으로 검토했다. 첫 구현인 Python v0.1은 비교와 롤백을 위해 보존한다. 기본 실행기는 macOS용 Rust v0.2다.
+The default runner is a standalone Rust executable for macOS. The Python v0.1 implementation remains available for comparisons and rollback. Claude Fable 5.2 reviewed the original README, runner, and tests at `20fef51`.
 
-## 아키텍처와 구현 언어 선택 기준
+## Design priorities
 
-아래 호환 조건과 안전 규칙을 충족하는 후보 중 실제 사용 환경에서 성능이 가장 높은 구조를 우선한다. 구현 언어를 바꾸는 데 드는 개발 비용은 평가에서 제외한다.
+Choose the fastest design under real workloads among the options that meet the safety and compatibility requirements below. Exclude the development cost of switching languages from that decision. Keep project documentation, release notes, and user-facing messages in English.
 
-## 사용자가 경험할 동작
+## One shared slot per user
 
-같은 맥 사용자 계정에서 Codex가 전체 빌드를 실행하는 동안 Claude Code나 터미널에서 제출한 전체 테스트는 기다린다. 첫 작업이 끝나고 macOS 메모리 압력이 정상이면 두 번째 작업이 시작된다. 에이전트는 전역 지침으로, 사람은 `resource run -- 명령`으로 참여한다. Orca의 원격 세션은 실제 작업이 실행되는 호스트의 정책을 따른다.
+If Codex is running a build, a test suite submitted through Claude Code or a terminal waits for the build to finish and for macOS to report normal memory pressure. Agents participate through their global instructions. People opt in by running `resource run -- COMMAND`. Remote sessions, including Orca sessions, follow the policy on the host that runs the work.
 
-v0.1은 GNU Parallel의 `sem`과 기존 슬롯 식별자 및 경로를 유지한다. 실행기의 역할은 시작 시점의 경합 조정이다. 실행 중인 작업의 CPU·RAM 강제 상한은 별도의 문제다. 메모리 압력 경고·측정 실패 시 대기하고, 대기 시간 초과는 작업을 시작하지 못한 결과로 보고한다. 기존의 워커 제한과 중첩 호출 차단을 유지한다.
+The runner controls when jobs start. It preserves worker limits and rejects nested invocations. It does not enforce hard CPU or RAM limits after launch. Elevated or unknown memory pressure blocks admission. A wait timeout means the job never started.
 
-## Rust 실행 경로
+## Rust execution path
 
-`status`는 macOS의 `sysctlbyname`과 Mach 통계를 직접 읽는다. 일반 조회의 350ms 표본과 빠른 조회의 생략 규칙은 유지한다. 스왑 사용량은 바이트 단위 원값이므로 Python의 텍스트 반올림과 소폭 다를 수 있다.
+### System metrics
 
-`run`은 외부 실행기 없이 같은 프로세스에서 시작 허용 여부를 판단하고 직접 자식을 실행한다. 메모리 대기 중 macOS의 정상 압력 알림으로 깨어나며 알림이 없거나 측정이 실패해도 최대 1초마다 다시 확인한다. 이벤트 자체로 실행을 허용하지 않는다. 슬롯 획득 뒤와 명령 시작 직전에 압력과 마감 시각을 확인한다. 대기 한도가 0이면 즉시 메모리를 확인하고 슬롯 경합에 한해 최대 1초를 허용한다. 양수는 소수점 이하를 버리지 않고 같은 마감 시각을 쓴다.
+`status` reads macOS metrics directly through `sysctlbyname` and Mach statistics. The standard command samples swap activity over 350 ms. The `--fast` flag skips that sample, keeps the same JSON keys and admission rules, and sets `memory.swap_activity` to `null`. Rust returns the raw swap usage in bytes. Python parses rounded text, so the values may differ slightly.
 
-GNU Parallel 20260922의 단일 슬롯과 호환되도록 `parallel/semaphores/id-codex-resource-heavy-<UID>` 아래 기준 파일의 하드 링크 수로 점유를 판별한다. 같은 경로에 대응하는 `.lock` 파일에 짧게 배타 잠금을 잡고, 잠금을 얻은 파일이 경로의 현재 파일과 같은지 확인한다. 기존 Python 및 GNU sem 호출과 상호 배제를 유지하기 위해 이 부분만 직접 구현한다. GNU 버전이 바뀌면 양방향 직렬화 검사를 다시 한다. Rust는 실행기 PID에 이어 직접 자식 PID의 링크도 추가한다. 정상 종료 시 활성 표시를 지운 뒤 링크를 해제한다. 비정상 종료 후에는 같은 호스트에서 사라진 PID의 링크만 회수한다. 자식 생성 직후 링크를 추가하기 전의 SIGKILL과 별도 그룹으로 이탈한 자손은 완전한 정리를 보장하지 않는다.
+### Admission and deadlines
 
-SIGINT·SIGTERM·SIGHUP 처리기는 대기부터 자식 종료까지 한 번만 등록한다. 취소되면 별도 프로세스 그룹을 종료하고 직접 자식을 회수한다. 실행 중 진단이나 이력 쓰기, 정리 실패는 확정된 종료 코드를 바꾸지 않는다. Rust 자체 실행은 결과 파일을 쓰지 않는다. 기존 Python 호출이 설치 교체 중인 실행기에 도달할 때만 `_guard-exec`로 기존 v1 또는 정수 결과를 돌려준다.
+The Rust process makes the admission decision and spawns the child directly. It waits for normal memory pressure before requesting the slot and checks again after acquiring it, just before launch. A macOS notification wakes the runner when pressure returns to normal. The runner always reads the current pressure before admitting work. It checks at least once a second while waiting, even if no notification arrives or a measurement fails.
 
-## 배포 전 우선순위
+Both memory checks and the slot wait share one monotonic deadline. Positive timeouts retain fractional seconds. With `--wait-timeout 0`, the runner checks memory immediately and allows up to one second for slot contention.
 
-1. **취소 후 슬롯 복구 검증.** 같은 세마포어 디렉터리와 같은 슬롯으로 후속 작업이 시작되는지 검사하고, 다른 대기자가 살아 있는지도 확인한다.
-2. **터미널·에이전트 종료 시 동작 결정.** SIGINT, SIGTERM, SIGHUP을 처리한다. 슬롯 전 메모리 대기는 즉시 중단하고, 슬롯 요청 이후에는 호출자가 격리된 프로세스 그룹을 SIGKILL로 종료한다. 가드를 직접 실행한 경우 가드가 자식에게 받은 신호를 전달한다. 취소는 이력에 `cancelled`로 남긴다. 터미널 닫기와 호출자 강제 종료를 각각 시험해 자식 프로세스와 슬롯의 상태를 기록한다. 정상 취소에는 작업이 정리할 시간을 주되 후속 작업이 겹쳐 시작하지 않아야 한다. 독립 프로세스 그룹으로 이탈한 자손까지 정리한다고 약속하려면 별도 검증이 필요하다.
-3. **진단 결과 구분.** 공용 슬롯과 메모리 대기 시간 초과를 각각 보고한다. 진단은 표준 오류로 쓰고 자식의 종료 코드와 표준 입출력은 보존한다. 메모리 경고 우회 옵션은 후속 후보다.
+### Sharing a slot with GNU Parallel
 
-## 구현 간 호환 기준
+The Python runner uses GNU Parallel's `sem`. Both versions use the following settings.
 
-- `resource status --fast`는 스왑 활동 표본을 수집하지 않는다. JSON 키와 실행 가능 여부 판단은 기본 모드와 같고 `memory.swap_activity`는 `null`이다.
-- 명령 표면은 `resource status --json`, `resource history [--days N] [--json]`, `resource run --wait-timeout SECONDS -- COMMAND …`다. 상태 JSON의 기존 키와 형식을 유지한다. 대기 시간의 기본값은 300초다. 시작 전 시간 초과는 75, 실행기와 내부 작업 사이의 결과 전달 실패는 70이다. 자식 명령의 종료 코드는 그대로 전달하고, 신호로 종료된 경우에는 `128 + 신호 번호`를 반환한다. 자식도 75로 종료할 수 있으므로, 이 경우 이력의 `reason`은 `command_exit`이다.
-- 혼합 설치에서는 GNU `sem`의 `PARALLEL_HOME=$HOME/Library/Caches/resource-runner/parallel`, 슬롯 ID `codex-resource-heavy-<UID>`, 동시 작업 1개를 유지한다. `active.json`의 `pid`, `executable`, `state`(`waiting_for_memory` 또는 `running`), `started_at`, `run_id`도 유지한다. 대기 중에 설치 파일이 교체될 수 있으므로 새 호출자는 `RESOURCE_RESULT_VERSION=1`로 구조화 결과를 요청한다. 새 작업 실행부는 이 표시가 없는 기존 호출자에게 정수 종료 코드를 쓰며, 새 호출자도 기존 작업 실행부의 정수 종료 코드를 읽을 수 있다.
-- 새 구현은 같은 슬롯에 구버전과 작업을 제출해 겹치지 않는지 검증한다. 압력 경고 시 대기, 종료 코드와 입출력 전달, 실행 중 취소 후 슬롯 재사용도 반복 검증한다.
+| Setting | Value |
+|---|---|
+| `PARALLEL_HOME` | `$HOME/Library/Caches/resource-runner/parallel` |
+| Slot ID | `codex-resource-heavy-<UID>` |
+| Concurrent jobs | 1 |
+| Active job file | `active.json`, mode `0600` |
+| Active job fields | `pid`, `executable`, `state`, `started_at`, `run_id` |
+| Active job states | `waiting_for_memory`, `running` |
 
-## 시작 대기와 임시 파일 정리
+To share a slot with GNU Parallel 20260922 without launching Perl, Rust counts hard links to the anchor file under `parallel/semaphores/id-codex-resource-heavy-<UID>`. It briefly locks the corresponding `.lock` file and verifies that the open descriptor still refers to the file at that path. Rerun the interoperability tests in both directions when the GNU version changes.
 
-Python v0.1 호출자는 중첩 실행과 `sem` 설치 여부를 확인한 후 슬롯 밖에서 메모리 압력이 정상이 될 때까지 기다린다. 이 단계에서는 슬롯을 요청하거나 `active.json`을 쓰지 않는다. 압력이 정상이 되면 남은 대기 시간으로 슬롯을 요청하고, 슬롯을 얻은 가드가 압력을 다시 확인한다. 두 메모리 확인과 슬롯 대기는 하나의 마감 시각을 공유한다. `--wait-timeout 0`이면 메모리 압력을 즉시 확인한다. 정상일 경우 GNU `sem`의 최소 1초 슬롯 대기 설정을 사용한다. 이 최소 1초 `--semaphore-timeout`은 `--wait-timeout 0`뿐 아니라 슬롯 전 메모리 대기 뒤 남은 시간이 1초 미만일 때도 적용되며, 가드는 마감 시각 이후의 명령 시작을 `admission_timeout`으로 막는다.
+Rust adds a link for the runner PID and then one for its direct child. On normal shutdown, it clears the active job marker before releasing the links. After an abnormal exit, it reclaims only links for dead PIDs on the same host. Cleanup is not guaranteed if SIGKILL arrives between spawning the child and creating its link, or if descendants leave the process group.
 
-실행 요청이 끝날 때 자신의 결과 파일과 활성 표시를 정리한다. 정리 시 살아 있는 활성 작업이 없으면 상태 디렉터리 바로 아래의 `result.*`, `result.*.pending`, `.active.*` 중 수정 후 1시간이 지난 일반 파일을 삭제한다. 활성 표시 파일과 이력, 세마포어 디렉터리는 보존한다.
+### Cancellation and results
 
-## 실행 이력 v1
+The runner registers handlers for SIGINT, SIGTERM, and SIGHUP once, before waiting, and keeps them through child exit. Before acquisition, cancellation interrupts the wait. When a command is running, the supervisor kills the isolated process group with SIGKILL and reaps the direct child. A directly invoked compatibility guard forwards the received signal to its child. The history reason is `cancelled`.
 
-이력은 UTF-8 JSON Lines이며, 프리플라이트를 통과한 실행 시도마다 호출자가 결과 한 줄을 추가한다. 슬롯 요청 전 시간 초과나 취소도 기록한다. 호출자가 강제 종료됐거나 이력 파일을 기록할 수 없으면 결과가 누락될 수 있다. `status`와 `history`는 읽기 전용이다.
+Diagnostics go to standard error. The runner preserves the child's standard streams and exit status. A failure to update metadata, write history, or clean up temporary files must preserve an already determined result.
 
-| 필드 | 의미 |
-| --- | --- |
-| `schema_version`, `timestamp`, `run_id` | 버전 1, 밀리초가 포함된 UTC ISO 8601 시각, 32자리 16진 실행 ID |
-| `reason`, `exit_code` | `slot_timeout`, `memory_timeout`, `admission_timeout`, `command_exit`, `cancelled`, `spawn_error`, `runner_error`, `legacy_result` 중 하나와 반환 코드. `legacy_result`는 구버전 작업 실행부가 정수 코드만 돌려준 경우 |
-| `command_started` | 시작 여부. 취소나 내부 실패로 판단할 수 없으면 `null` |
-| `pressure`, `blocked_pressure` | 마지막으로 결과에 반영된 압력과 대기 중 관측한 마지막 비정상 압력. 값은 `normal`, `warning`, `critical`, `unknown` 또는 미관측 시 `null` |
-| `timeout_seconds` | 설정한 시작 대기 한도. 초 단위 숫자 |
-| `wait_ms`, `slot_wait_ms`, `memory_wait_ms`, `run_ms` | 제출부터 시작 결정까지 걸린 전체 대기, 슬롯 요청부터 획득 또는 슬롯 시간 초과까지 걸린 대기, 슬롯 요청 전과 슬롯 획득 후의 메모리 대기 합계, 실행 시간. 단조 시계로 측정한 밀리초 정수. 구간을 관측하지 못했으면 해당 필드는 `null` |
+Native Rust runs pass results in memory. If a Python caller is waiting in GNU sem when an upgrade replaces the executable, it can still invoke `_guard-exec`. Callers request structured JSON with `RESOURCE_RESULT_VERSION=1`. The guard returns an integer exit code when the marker is absent. The Python caller accepts both formats, including an integer returned by an older guard after rollback.
 
-구현체들은 같은 디렉터리의 `history.v1.lock`에 배타적 `flock`을 걸고 이력 정리와 한 줄 추가를 직렬화한다. `history.v1.YYYY-MM-DD.NNNNNN.jsonl`로 UTC 날짜별로 나누고, 한 파일이 16MiB를 넘기기 전에 같은 날짜의 다음 번호 파일에 기록한다. 새 기록을 추가할 때 그 날짜를 포함한 최근 UTC 30일을 벗어난 파일을 지우고, 총량이 1,000,000,000바이트를 넘기기 전에 오래된 파일부터 정리한다. 기존 두 파일은 다음 기록 때 같은 보존 기준을 적용해 날짜별 `history.v1.YYYY-MM-DD.legacy-<SHA-256>.jsonl`로 이동한다. 이력 파일은 사용자 전용 권한으로 생성한다. 명령 이름, 인자, 경로, 환경 변수, 입출력은 기록하지 않는다. 호환되지 않는 레코드 형식 변경에는 새 버전의 파일 이름을 사용한다.
+## CLI and exit codes
 
-`resource history`는 오늘을 포함한 최근 UTC 30일을 기본 집계한다. `--days N`은 1 이상의 정수다. 날짜별 파일과 남아 있는 기존 이력 파일을 읽고, 시작 건수와 대기 시간 초과 건수, 사유·종료 코드·메모리 압력 빈도, 대기 및 실행 시간의 최솟값·p50·p90·최댓값을 표시한다. 파싱할 수 없는 줄은 `corrupt_lines`에 집계한다. 빈 이력은 0건을 반환하며, 조회는 상태 디렉터리나 잠금 파일을 만들거나 이력을 마이그레이션하지 않는다. 조회 중 실행 이력이 기록되면 읽은 시점에 따라 집계가 달라질 수 있다. Rust는 시간 숫자를 모아 백분위를 계산한다. 2개 표본에서 p90이 p50보다 작아지는 기존 오류를 바로잡아 p90에 최소 p50을 적용한다.
+```sh
+resource status [--fast] [--json]
+resource history [--days N] [--json]
+resource run [--wait-timeout SECONDS] -- COMMAND [ARGS...]
+```
 
-## 배포와 전환
+The default start timeout is 300 seconds. A timeout before launch returns 75. Failure to communicate a result between the caller and guard returns 70. A command that starts returns its own exit code, or `128 + signal` for signal termination. A child that returns 75 has the history reason `command_exit`.
 
-독립 저장소를 실행기 원본으로, 개인 settings 저장소를 설치 버전과 에이전트 정책의 관리자로 두는 방안을 제안한다. 전환 전 두 사본을 대조하고, 검증된 버전과 해시로 설치·롤백을 재현할 수 있게 한다. 전환 중 두 버전이 동시에 쓰여도 같은 슬롯을 사용해야 한다.
+## Python compatibility and temporary files
 
-공개 후보의 통과 기준은 깨끗한 macOS 사용자 환경에서 설치, 서로 다른 작업 디렉터리의 직렬 실행, 대기·실행 중 취소, 취소 후 슬롯 재사용, Codex·Claude의 실제 전역 정책 사용이다. 확인한 Python·GNU Parallel·macOS 버전을 기록하고 공개 라이선스를 선택한다. 현재 설치 원본 전환과 GitHub 게시는 별도 단계다.
+The v0.1 Python caller checks for nested execution and the availability of GNU sem. It waits for memory outside the slot without creating `active.json`. Once memory pressure is normal, it requests the slot with the remaining time budget. The guard rechecks pressure after acquisition. GNU sem uses a minimum one-second slot timeout for zero or subsecond budgets. With a positive budget, the guard rejects a late start as `admission_timeout`.
+
+At the end of a request, the runner cleans up its own result file, if any, and active marker. When no live job is active, it removes regular files named `result.*`, `result.*.pending`, or `.active.*` at least one hour old directly under the state directory. The sweep preserves the active marker, history files, and semaphore directory.
+
+## Run history v1
+
+The caller appends one UTF-8 JSON Lines record per request that passes preflight, including timeouts and cancellations before the slot request. A forced termination or a write failure can leave a gap in the history. Both `status` and `history` are read-only.
+
+| Fields | Meaning |
+|---|---|
+| `schema_version`, `timestamp`, `run_id` | Version 1, UTC ISO 8601 timestamp with milliseconds, and a 32-digit hexadecimal run ID |
+| `reason`, `exit_code` | Outcome and return code. Reasons are `slot_timeout`, `memory_timeout`, `admission_timeout`, `command_exit`, `cancelled`, `spawn_error`, `runner_error`, and `legacy_result`. The last indicates an integer-only result from an older guard. |
+| `command_started` | Whether the command started, or `null` if cancellation or an internal failure left this unknown |
+| `pressure`, `blocked_pressure` | Last pressure in the result and last abnormal pressure observed while waiting. Values are `normal`, `warning`, `critical`, `unknown`, or `null` if unobserved. |
+| `timeout_seconds` | Configured time limit for starting the command |
+| `wait_ms`, `slot_wait_ms`, `memory_wait_ms`, `run_ms` | Total time to the launch decision, time from slot request to acquisition or timeout, combined memory waits before and after acquisition, and command runtime. Values are monotonic milliseconds or `null` for unobserved intervals. |
+
+### Retention and privacy
+
+Both implementations hold an exclusive `flock` on `history.v1.lock` during migration, retention, and append. Daily segments use `history.v1.YYYY-MM-DD.NNNNNN.jsonl`. Writers rotate to the next sequence number before a segment exceeds 16 MiB.
+
+Each write retains the most recent 30 UTC dates including the record date and evicts the oldest files before the total exceeds 1,000,000,000 bytes. The next write migrates the two legacy files into daily `history.v1.YYYY-MM-DD.legacy-<SHA-256>.jsonl` segments under the same retention policy.
+
+History files use mode `0600`. They exclude command names, arguments, paths, environment variables, input, and output. Incompatible schema changes require a new filename version.
+
+### Read-only summaries
+
+By default, `resource history` covers 30 UTC days including today. The `--days N` option accepts a positive integer. The reader scans daily segments and remaining legacy files. It counts started jobs and timeouts, groups results by reason, exit code, and pressure, and reports minimum, p50, p90, and maximum durations. Malformed lines contribute to `corrupt_lines`.
+
+An empty history returns zero runs. Queries never create state directories, acquire locks, or migrate records. Concurrent writes can affect which records a query sees. Rust retains the numeric duration samples for percentiles and ensures p90 is at least p50, correcting a two-sample edge case in Python.
+
+## Release and migration checks
+
+- Verify installation in a clean macOS account and record the macOS, Python, and GNU Parallel versions used for testing. The project uses the MIT license.
+- Submit jobs from different directories and in both version orders. Check that jobs never overlap, including during upgrades and rollbacks.
+- Check pressure warnings, timeout diagnostics, stream forwarding, and exit codes. Distinguish slot contention from memory pressure.
+- Cancel a waiter and a running job. Verify that other waiters survive and a subsequent job can acquire the same slot. Test terminal closure and forced supervisor termination separately. Check the child processes and slot state after each test.
+- Verify that Codex and Claude Code use the intended global policy. Keep local installation and GitHub publication as separate steps.
+
+The proposed deployment model uses this repository as the source of truth and a separate settings repository to manage installed versions and agent policy. Compare both copies before switching and retain the version and hash needed for reproducible installation and rollback.

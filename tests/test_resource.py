@@ -1792,7 +1792,7 @@ class RustPythonCompatibilityTests(unittest.TestCase):
             env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="8", PARALLEL_HOME="caller-value")
             check = (
                 "import os,sys; "
-                "assert sys.argv[1:] == ['a b', '한글', '--fast', '$x']; "
+                "assert sys.argv[1:] == ['a b', '\ud55c\uae00', '--fast', '$x']; "
                 "assert os.environ['RESOURCE_RUN_ACTIVE']=='1'; "
                 "assert os.environ['PARALLEL_HOME']=='caller-value'; "
                 "assert os.environ['OMP_NUM_THREADS']=='1'; "
@@ -1801,7 +1801,7 @@ class RustPythonCompatibilityTests(unittest.TestCase):
                 "sys.stdout.write(sys.stdin.read()); sys.stderr.write('child-stderr')"
             )
             result = subprocess.run(
-                [str(self.rust), "run", "--", sys.executable, "-c", check, "a b", "한글", "--fast", "$x"],
+                [str(self.rust), "run", "--", sys.executable, "-c", check, "a b", "\ud55c\uae00", "--fast", "$x"],
                 input="child-stdin", text=True, capture_output=True, env=env, timeout=8,
             )
             self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "child-stdin", "child-stderr"))
