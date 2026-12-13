@@ -15,6 +15,38 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// Only use fields computed in this process. Recent history may belong to a different caller.
+pub fn failure(detail: &Value, started: Option<bool>) -> String {
+    let reason = detail["reason"].as_str().unwrap_or("runner_error");
+    let code = &detail["exit_code"];
+    let description = match reason {
+        "memory_timeout" => "heavy job not started: waiting for normal memory pressure timed out",
+        "slot_timeout" => "heavy job not started: shared slot wait timed out",
+        "admission_timeout" => "heavy job not started: wait timeout expired before launch",
+        "coalesce_timeout" => "duplicate stopped waiting; original job may still be active",
+        "coalesced" => "duplicate received the original job's exit code",
+        "spawn_error" if code == 127 => {
+            "heavy job not started: executable or interpreter not found"
+        }
+        "spawn_error" => "heavy job not started: could not launch executable",
+        "command_exit" => "child command failed",
+        "cancelled" => "request cancelled by signal",
+        _ => "runner could not complete the request",
+    };
+    let started = match started {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    let profile = detail["profile"].as_str().unwrap_or("default");
+    let pressure = detail["pressure"].as_str().unwrap_or("unknown");
+    let id = detail["run_id"].as_str().unwrap_or("unknown");
+    format!(
+        "resource: {description} [reason={reason} exit={code} started={started} profile={profile} pressure={pressure} wait_ms={} run_id={id}]",
+        detail["wait_ms"]
+    )
+}
+
 pub fn wall_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -231,5 +263,40 @@ mod tests {
         assert_eq!(record["swap_growth_bytes_per_second"], 204.8);
         append(tmp.path(), &record).unwrap();
         assert_eq!(recent(tmp.path(), 1).unwrap()["events"][0]["worker_cap"], 1);
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    #[test]
+    fn same_exit_status_distinguishes_admission_from_child_failure() {
+        let mut detail = json!({"reason":"memory_timeout","exit_code":75,"pressure":"warning",
+            "profile":"quick","wait_ms":5001,"run_id":"fixture","unused":"SENSITIVE"});
+        let s = failure(&detail, Some(false));
+        assert!(s.contains("reason=memory_timeout exit=75 started=no profile=quick pressure=warning wait_ms=5001 run_id=fixture"));
+        assert!(!s.contains("SENSITIVE"));
+        detail["reason"] = json!("command_exit");
+        let s = failure(&detail, Some(true));
+        assert!(s.contains("reason=command_exit exit=75 started=yes"));
+        assert!(!s.contains("timed out"));
+    }
+
+    #[test]
+    fn follower_and_spawn_errors_are_not_child_failures() {
+        for (reason, code, expected) in [
+            ("spawn_error", 127, "not found"),
+            ("spawn_error", 126, "could not launch"),
+            ("coalesce_timeout", 75, "may still be active"),
+            ("coalesced", 75, "original job"),
+            ("slot_timeout", 75, "shared slot"),
+            ("admission_timeout", 75, "before launch"),
+            ("cancelled", 130, "cancelled by signal"),
+            ("runner_error", 70, "runner could not"),
+        ] {
+            let s = failure(&json!({"reason":reason,"exit_code":code}), None);
+            assert!(s.contains(expected) && s.contains("started=unknown"));
+        }
     }
 }

@@ -81,6 +81,8 @@ resource run [--profile PROFILE] [--wait-timeout SECONDS] [--coalesce-key KEY] -
 
 The default start timeout is 300 seconds. A timeout before launch returns 75. Failure to communicate a result between the caller and guard returns 70. A command that starts returns its own exit code, or `128 + signal` for signal termination. A child that returns 75 has the history reason `command_exit`.
 
+For a failed queued request, the Rust caller writes one best-effort diagnostic to stderr using its own measured outcome. The line includes reason, exit code, whether this caller started a child, profile, pressure, wait time and run ID. A follower reports its own wait or the original exit code. The diagnostic never reads a different caller's history or prints arguments, paths, child output or environment values. Success output, cancellation, admission rules and v1 history stay unchanged.
+
 ## Python compatibility and temporary files
 
 The v0.1 Python caller checks for nested execution and the availability of GNU sem. It waits for memory outside the slot without creating `active.json`. Once memory pressure is normal, it requests the slot with the remaining time budget. The guard rechecks pressure after acquisition. GNU sem uses a minimum one-second slot timeout for zero or subsecond budgets. With a positive budget, the guard rejects a late start as `admission_timeout`.

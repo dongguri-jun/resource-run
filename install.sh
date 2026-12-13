@@ -1,5 +1,5 @@
 #!/bin/sh
-# resource-run v0.3.0 · macOS / Apple Silicon
+# resource-run v0.3.1 · macOS / Apple Silicon
 set -eu
 
 install_resource() {
@@ -19,8 +19,8 @@ install_resource() {
     tmp=$(mktemp -d "$bindir/.resource-install.XXXXXXXX")
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
-    url='https://github.com/dongguri-jun/resource-run/releases/download/v0.3.0/resource-run-v0.3.0-macos-arm64.tar.gz'
-    sha='db90801ae6f43e79c5da0d12e7c0db0bf247a95bb34f5c1397faa38f17a7ee6a'
+    url='https://github.com/dongguri-jun/resource-run/releases/download/v0.3.1/resource-run-v0.3.1-macos-arm64.tar.gz'
+    sha='591f4c19a4828a839d507dfe74e0b1b2dc076e65355e42334f934cc7b8a9b6a1'
     curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 "$url" -o "$tmp/release.tar.gz"
     (cd "$tmp" && printf '%s  release.tar.gz\n' "$sha" | shasum -a 256 -c - >/dev/null) || {
         echo 'SHA-256 verification failed. Installation stopped.' >&2

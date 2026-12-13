@@ -327,29 +327,17 @@ fn execute(req: Request<'_>, events: &mut Events, timeout: Option<f64>, submitte
         eprintln!("resource: could not write local run history");
     }
     let _ = state::sweep(req.dir);
-    let detail = match outcome.1 {
-        "coalesced" => {
-            eprintln!("resource: shared the original background job's exit code");
-            None
-        }
-        "coalesce_timeout" => Some("timed out waiting for the original background job".into()),
-        "slot_timeout" => Some("shared slot wait timed out".to_string()),
-        "memory_timeout" => Some(format!(
-            "memory pressure is {}",
-            p.pressure.unwrap_or("unknown")
-        )),
-        "admission_timeout" => Some("wait timeout expired before launch".to_string()),
-        "runner_error" => {
-            eprintln!("resource: could not complete the runner protocol");
-            None
-        }
-        _ => None,
-    };
-    if let Some(detail) = detail {
-        eprintln!(
-            "resource: heavy job not started: {detail} (waited {:.3}s)",
-            end - submitted
+    if outcome.0 != 0 {
+        // Never mix the child command or its output into the diagnostic.
+        // Ignore a closed stderr so reporting cannot change the exit status.
+        use std::io::Write;
+        let _ = writeln!(
+            io::stderr(),
+            "{}",
+            diagnostics::failure(&detail, p.command_started)
         );
+    } else if ticket.coalesced {
+        eprintln!("resource: shared the original background job's exit code");
     }
     outcome.0
 }

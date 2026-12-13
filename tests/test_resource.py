@@ -2101,6 +2101,8 @@ class RustPythonCompatibilityTests(unittest.TestCase):
                 env=environment, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
             )
             self.assertEqual(slot_timeout.returncode, 75, slot_timeout.stderr)
+            self.assertIn("reason=slot_timeout exit=75 started=no", slot_timeout.stderr)
+            self.assertEqual(slot_timeout.stdout, "")
             self.assertEqual(holder.wait(timeout=5), 0)
             for code in (75, 126, 127):
                 if code == 75:
@@ -2114,6 +2116,11 @@ class RustPythonCompatibilityTests(unittest.TestCase):
                     command = [str(root / "missing-command")]
                 result = self._run("rust", environment, *command)
                 self.assertEqual(result.returncode, code, result.stderr)
+                reason = "command_exit" if code == 75 else "spawn_error"
+                started = "yes" if code == 75 else "no"
+                self.assertIn(f"reason={reason} exit={code} started={started}", result.stderr)
+                self.assertNotIn(secret, result.stderr)
+                self.assertNotIn(str(root), result.stderr)
 
             history_paths = sorted(self._state(home).glob("history.v1.*.jsonl"))
             raw_history = "\n".join(path.read_text(encoding="utf-8") for path in history_paths)

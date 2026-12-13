@@ -6,22 +6,22 @@ Terminals, Codex, Claude Code, and Orca share the same slot when they use the sa
 
 ## Install on a Mac with Apple silicon
 
-Paste these three lines into Terminal. The [v0.3.0 release](https://github.com/dongguri-jun/resource-run/releases/tag/v0.3.0) works without Rust, Python, Homebrew, or administrator privileges.
+Paste these three lines into Terminal. The [v0.3.1 release](https://github.com/dongguri-jun/resource-run/releases/tag/v0.3.1) works without Rust, Python, Homebrew, or administrator privileges.
 
 ```sh
-curl -fsSL https://github.com/dongguri-jun/resource-run/releases/download/v0.3.0/install.sh | /bin/sh
+curl -fsSL https://github.com/dongguri-jun/resource-run/releases/download/v0.3.1/install.sh | /bin/sh
 export PATH="$HOME/.local/bin:$PATH"
 resource --version
 ```
 
-You should see `resource 0.3.0`. To make the command available in future zsh sessions, add the `export` line to `~/.zshrc` if `~/.local/bin` is missing from your PATH.
+You should see `resource 0.3.1`. To make the command available in future zsh sessions, add the `export` line to `~/.zshrc` if `~/.local/bin` is missing from your PATH.
 
-The [installer](install.sh) checks the archive's SHA-256 digest and installs one executable at `~/.local/bin/resource`. It leaves other files and symbolic links at that path untouched. To upgrade from v0.2.0, wait for your current jobs to finish, move the old executable to a backup location, and run the three commands above. Keep the backup until you have verified the new version.
+The [installer](install.sh) checks the archive's SHA-256 digest and installs one executable at `~/.local/bin/resource`. It leaves other files and symbolic links at that path untouched. To upgrade from an earlier release, wait for your current jobs to finish, move the old executable to a backup location, and run the three commands above. Keep the backup until you have verified the new version.
 
 ### Manual installation
 
-1. Download the [Apple silicon archive](https://github.com/dongguri-jun/resource-run/releases/download/v0.3.0/resource-run-v0.3.0-macos-arm64.tar.gz) and [SHA256SUMS](https://github.com/dongguri-jun/resource-run/releases/download/v0.3.0/SHA256SUMS).
-2. Run `shasum -a 256 resource-run-v0.3.0-macos-arm64.tar.gz` and compare the result with the archive's entry in `SHA256SUMS`.
+1. Download the [Apple silicon archive](https://github.com/dongguri-jun/resource-run/releases/download/v0.3.1/resource-run-v0.3.1-macos-arm64.tar.gz) and [SHA256SUMS](https://github.com/dongguri-jun/resource-run/releases/download/v0.3.1/SHA256SUMS).
+2. Run `shasum -a 256 resource-run-v0.3.1-macos-arm64.tar.gz` and compare the result with the archive's entry in `SHA256SUMS`.
 3. If the hashes match, extract the archive and move `resource` into `~/.local/bin/`. Follow the PATH instructions above.
 
 The prebuilt executable is ad hoc signed. It has no Apple Developer ID signature or notarization. If macOS blocks it, you can [build from source](#build-from-source).
@@ -43,7 +43,7 @@ resource run -- npx playwright test --workers=2
 
 The default **300-second timeout** applies to waiting for a job to start. Once the command starts, it can run to completion. Use `resource run --wait-timeout 60 -- COMMAND` to change the wait limit.
 
-The runner checks memory pressure before requesting the slot and again after acquiring it. If the wait expires, it reports the reason on standard error and returns exit code 75. A child can also return 75, so check the history reason to distinguish the two cases.
+The runner checks memory pressure before requesting the slot and again after acquiring it. If the wait expires, it reports the reason on standard error and returns exit code 75. A child can also return 75. From v0.3.1, failed requests print their reason and run ID on stderr. For example, `reason=memory_timeout exit=75 started=no` means admission expired. With `reason=command_exit exit=75 started=yes` the child ran and returned 75. Use the run ID to match `resource diagnostics --json` for more detail.
 
 SIGINT, SIGTERM, and SIGHUP cancel the wait or stop the running command's process group. The runner limits selected worker settings. It does not enforce hard CPU or RAM limits. For remote jobs, apply the resource policy on the host that runs the command.
 
